@@ -596,7 +596,7 @@ class TestBuildingASnapshot:
         assert (resources.cpu, resources.memory, resources.disk) == (cpu, memory, disk)
 
     def test_the_region_sent_is_daytonas_own_not_this_platforms(self) -> None:
-        """`request.region` is Datalayer's — `r1` — and Daytona answered
+        """`request.region` is Datalayer's — `run1` — and Daytona answered
         "Region not found" for it on the first real build (2026-09-17).
 
         The owner names a Daytona region in `compatibility.regions`; that is
@@ -604,7 +604,7 @@ class TestBuildingASnapshot:
         """
         daytona = FakeDaytonaModule()
         a_builder(daytona=daytona).build(
-            a_request(region="r1", spec={"compatibility": {"regions": ["eu"]}})
+            a_request(region="run1", spec={"compatibility": {"regions": ["eu"]}})
         )
         params = daytona.client.snapshot.create_calls[0].args[0]
         assert params.region_id == "eu"
@@ -613,7 +613,7 @@ class TestBuildingASnapshot:
         """The field is left out rather than filled with something Daytona
         does not know — which is what every snapshot in a real account has."""
         daytona = FakeDaytonaModule()
-        a_builder(daytona=daytona).build(a_request(region="r1"))
+        a_builder(daytona=daytona).build(a_request(region="run1"))
         params = daytona.client.snapshot.create_calls[0].args[0]
         assert params.region_id is None
 

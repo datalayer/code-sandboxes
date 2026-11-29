@@ -80,7 +80,7 @@ def test_every_service_the_sdk_knows_about_points_at_the_one_origin():
     # so this is a skip and not a failure.
     sdk_urls = pytest.importorskip("datalayer_core.utils.urls")
 
-    urls = _urls_for_run("https://prod1.datalayer.run/")
+    urls = _urls_for_run("https://core1.datalayer.run/")
 
     services = [
         name
@@ -89,7 +89,7 @@ def test_every_service_the_sdk_knows_about_points_at_the_one_origin():
     ]
     assert services, "the SDK declares no service URLs; this test is testing nothing"
     for name in services:
-        assert getattr(urls, name) == "https://prod1.datalayer.run"
+        assert getattr(urls, name) == "https://core1.datalayer.run"
 
 
 def test_a_backend_that_cannot_be_imported_says_what_actually_failed(monkeypatch):

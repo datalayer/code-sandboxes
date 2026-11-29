@@ -62,7 +62,7 @@ jobs:
       - name: Read the providers' keys from Datalayer
         env:
           DATALAYER_API_KEY: ${{ secrets.DATALAYER_API_KEY }}
-          DATALAYER_IAM_URL: https://prod1.datalayer.run
+          DATALAYER_IAM_URL: https://core1.datalayer.run
         run: |
           python - <<'PY'
           import json

@@ -163,7 +163,7 @@ def a_request(**changes) -> BuildRequest:
         "lock_text": LOCK,
         "lock_digest": LOCK_DIGEST,
         "resolved_base": BASE,
-        "region": "r1",
+        "region": "run1",
         "size_class": "medium",
     }
     fields.update(changes)
@@ -504,7 +504,7 @@ class TestBuildingAndPushing:
         assert artifact.immutable_reference == f"{REGISTRY}/{repository}@{DIGEST}"
         assert artifact.provider_artifact_id == DIGEST
         assert artifact.mutable_alias == f"{REGISTRY}/{repository}:v3-bld-1"
-        assert artifact.region == "r1"
+        assert artifact.region == "run1"
         assert artifact.size_class == "medium"
         assert artifact.contract_version == "sandbox-contract/v1"
 
