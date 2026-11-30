@@ -346,6 +346,20 @@ class CodeSandboxClient:
         return str(backend_id) if backend_id else self._sandbox.sandbox_id
 
     @property
+    def provider_sandbox_id(self) -> str | None:
+        """The provider's own id of the started sandbox — a Modal object id, an E2B or
+        CoreWeave sandbox id, a Daytona id, a Kaggle kernel slug, an AgentCore
+        session id — or None before it is started or for a variant with none.
+
+        What ends the sandbox at its provider, or reattaches to it with the
+        manager's `get(id)`, once whoever started it is gone: a service that
+        holds sandboxes for others records it (Datalayer's Operator keeps it on
+        the sandbox's `ExternalSandbox` object).
+        """
+        sandbox_id = getattr(self._sandbox, "sandbox_id", None)
+        return str(sandbox_id) if sandbox_id else None
+
+    @property
     def kernel_info(self) -> dict[str, Any]:
         """Language metadata without exposing a variant's underlying client."""
         backend = getattr(self._sandbox, "kernel_client", None)
