@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-## 1.12.5
+## 1.12.6
 
 - core1 and run1 replace prod1 and r1: the Datalayer and Daytona adapters, their tests and the docs name the new hosts (#55).
 
