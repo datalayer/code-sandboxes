@@ -455,7 +455,7 @@ class Builder(ManagedBuilder):
                             resources=resources,
                             entrypoint=_CONTRACT_ENTRYPOINT,
                             # Only a region Daytona knows. `request.region` is
-                            # *Datalayer's* — `r1` — and sending it answered
+                            # *Datalayer's* — `run1` — and sending it answered
                             # "Region not found" on the first real Daytona
                             # build (2026-09-17). The owner names a Daytona
                             # region in `compatibility.regions`; with none,

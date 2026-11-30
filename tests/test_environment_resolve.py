@@ -1376,7 +1376,7 @@ class TestTheBuildkitRunner:
 def test_a_real_uv_resolve_locks_the_section_4_1_example() -> None:
     """The whole thing, against PyPI: needs the network, so it is a live test.
 
-    The p95 E1-04 asks for is measured on r1, through the BuildKit solve, not
+    The p95 E1-04 asks for is measured on run1, through the BuildKit solve, not
     here; this is the check that the argv, the constraints and the lock's
     assembly hold together against the real resolver.
     """

@@ -388,7 +388,7 @@ class Builder:
             # No Datalayer plane has a GPU node (D-20): a GPU class runs on
             # Modal or Daytona until E4-11.
             supports_gpu=False,
-            regions=("r1",),
+            regions=("run1",),
             max_build_seconds=self._max_build_seconds,
             max_artifact_bytes=DEFAULT_MAX_ARTIFACT_BYTES,
         )
