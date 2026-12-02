@@ -150,3 +150,25 @@ def test_an_explicit_empty_name_or_gpu_overrides_the_config():
     DatalayerSandboxManager(token="t").create(config=config, name="", gpu="")
     assert _Sandbox.started[-1].config.name == ""
     assert _Sandbox.started[-1].config.gpu == ""
+
+
+class _ListedRuntime:
+    def __init__(self, uid, kind):
+        self.uid = uid
+        self.pod_name = uid
+        self.kind = kind
+        self.name = uid
+        self.given_name = uid
+        self.status = "running"
+        self.environment_name = "ai-agents-env"
+
+
+class _ListingClient:
+    def list_runtimes(self):
+        return [_ListedRuntime("01sandbox", "sandbox"), _ListedRuntime("01agent", "agent")]
+
+
+def test_the_list_holds_the_code_sandboxes_not_the_agents_runtimes():
+    manager = DatalayerSandboxManager(token="t")
+    manager._client = _ListingClient()
+    assert [info.id for info in manager.list()] == ["01sandbox"]

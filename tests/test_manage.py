@@ -198,7 +198,7 @@ def test_cli_list_renders_a_table(monkeypatch):
             ]
 
     monkeypatch.setattr(sandbox_cli, "get_manager", lambda *a, **k: _FakeManager())
-    result = CliRunner().invoke(sandbox_cli.app, ["list", "-v", "kaggle"])
+    result = CliRunner().invoke(sandbox_cli.app, ["ls", "-v", "kaggle"])
     assert result.exit_code == 0
     assert "my-kernel" in result.output
     assert "stopped" in result.output
@@ -259,7 +259,7 @@ def test_cli_list_of_a_failing_variant_exits_nonzero(monkeypatch):
         raise SandboxManagementError("no backend today")
 
     monkeypatch.setattr(sandbox_cli, "get_manager", _raise)
-    result = CliRunner().invoke(sandbox_cli.app, ["list", "-v", "docker"])
+    result = CliRunner().invoke(sandbox_cli.app, ["ls", "-v", "docker"])
     assert result.exit_code == 1
     assert "no backend today" in result.output
 

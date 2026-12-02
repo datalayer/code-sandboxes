@@ -181,7 +181,7 @@ def main() -> None:
             if args.keep:
                 print(
                     "Kept: the sandbox is stopped, not deleted — "
-                    "`code-sandboxes list -v daytona` shows it."
+                    "`code-sandboxes ls -v daytona` shows it."
                 )
     except Exception as exc:
         print("daytona REPL failed:", exc)

@@ -250,8 +250,8 @@ from Python or from the CLI, rendered as [rich](https://rich.readthedocs.io/)
 tables:
 
 ```bash
-code-sandboxes list                 # every variant that answers, one table
-code-sandboxes list -v kaggle       # one variant
+code-sandboxes ls                 # every variant that answers, one table
+code-sandboxes ls -v kaggle       # one variant
 code-sandboxes get <id> -v modal    # one sandbox, live status
 code-sandboxes create -v modal      # create detached, leave it running
 code-sandboxes update <id> -v modal --tag team=ai   # tags (modal), --name
