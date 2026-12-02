@@ -521,7 +521,7 @@ class KaggleSandboxManager(SandboxManager):
         if not any(info.id == ref for info in self.list()):
             return False
         # Kaggle's client prints "Kernel <ref> deleted successfully": the caller
-        # says it, in its own words (a code sandbox, not a Kaggle kernel).
+        # says it, in its own words (a sandbox, not a Kaggle kernel).
         with contextlib.redirect_stdout(io.StringIO()):
             executor.api.kernels_delete(ref, no_confirm=True)
         return True
