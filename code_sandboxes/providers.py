@@ -174,7 +174,7 @@ PROVIDERS: tuple[SandboxProvider, ...] = (
         requirements=(
             ProviderRequirement(
                 env_vars=("DATALAYER_API_KEY",),
-                hint="Sign in with `datalayer login`, or set DATALAYER_API_KEY.",
+                hint="Sign in with `datalayer signin`, or set DATALAYER_API_KEY.",
             ),
         ),
         environment_secrets=(
