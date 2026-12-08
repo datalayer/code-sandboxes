@@ -188,7 +188,7 @@ class _Client:
 @pytest.fixture
 def one_runtime(monkeypatch):
     """`from_id` against a client that has one runtime."""
-    import agent_runtimes.client as client_module
+    client_module = pytest.importorskip("agent_runtimes.client")
 
     client = _Client([_Runtime(uid="01UID", runtime_name="sb-01arz", name="my notebook")])
     monkeypatch.setattr(client_module, "AgentClient", lambda **kwargs: client)
@@ -365,7 +365,7 @@ def test_a_launched_sandbox_is_named_by_its_runtimes_uid(monkeypatch):
                 uid="01LAUNCHED", runtime_name="01launched", name=kwargs.get("name", "")
             )
 
-    import agent_runtimes.client as client_module
+    client_module = pytest.importorskip("agent_runtimes.client")
 
     monkeypatch.setattr(client_module, "AgentClient", lambda **kwargs: _Launcher())
     monkeypatch.setattr(DatalayerSandbox, "create_context", lambda self, name: name)
@@ -400,7 +400,7 @@ def test_from_id_opens_the_kernel_client(one_runtime):
 def test_a_runtime_that_cannot_be_reached_says_so(monkeypatch):
     """Rather than answering an object whose first execution fails elsewhere,
     with a message about whatever it touched first."""
-    import agent_runtimes.client as client_module
+    client_module = pytest.importorskip("agent_runtimes.client")
 
     client = _Client([_Runtime(uid="01UID", runtime_name="sb-01arz", explode=True)])
     monkeypatch.setattr(client_module, "AgentClient", lambda **kwargs: client)
@@ -506,7 +506,7 @@ class _CreatingClient(_Client):
 
 @pytest.fixture
 def creating_client(monkeypatch):
-    import agent_runtimes.client as client_module
+    client_module = pytest.importorskip("agent_runtimes.client")
 
     client = _CreatingClient([])
     monkeypatch.setattr(client_module, "AgentClient", lambda **kwargs: client)

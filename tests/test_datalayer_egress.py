@@ -39,7 +39,7 @@ class _Launched:
 
 @pytest.fixture
 def launcher(monkeypatch):
-    import agent_runtimes.client as client_module
+    client_module = pytest.importorskip("agent_runtimes.client")
 
     asked: list[dict[str, Any]] = []
 

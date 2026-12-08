@@ -37,7 +37,8 @@ jobs:
     uses: ./.github/workflows/reusable-python.yaml
     with:
       python-version: ${{ matrix.python-version }}
-      install-extras: test,datalayer
+      # The optional Datalayer SDK requires Python 3.11 or later.
+      install-extras: ${{ matrix.python-version == '3.10' && 'test' || 'test,datalayer' }}
       extra-packages: dbus-python keyring secretstorage
       run-tests: true
       test-command: pytest tests/ --cov=code_sandboxes --cov-report term-missing
