@@ -466,7 +466,7 @@ _TAG_OPTION = typer.Option(None, "--tag", help="Tag as key=value, repeatable (mo
 _CAPABILITY_OPTION = typer.Option(None, "--capability", help="Capability, repeatable (datalayer).")
 
 
-@app.command("list")
+@app.command("ls")
 def list_sandboxes(
     variant: str | None = _VARIANT_OPTION,
     server_url: str | None = _SERVER_URL_OPTION,

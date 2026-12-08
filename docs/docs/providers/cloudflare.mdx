@@ -120,7 +120,7 @@ sandbox.files.read_bytes("/workspace/data.parquet")
 
 `create`, `get` and `delete` are answered; `list` is **not**. The bridge
 exposes a sandbox by its id and has no endpoint that enumerates them, so
-`code-sandboxes list -v cloudflare` raises with that reason rather than
+`code-sandboxes ls -v cloudflare` raises with that reason rather than
 answering with an empty list — "none" and "cannot know" are different facts,
 and a management tool that confuses them loses sandboxes. See the
 [management guide](/cli#creating-and-managing-sandboxes).

@@ -206,7 +206,7 @@ from the CLI or from Python. Every variant answers the same four verbs:
 | Verb | CLI | Python |
 | --- | --- | --- |
 | Create | `code-sandboxes create -v <variant>` | `get_manager(variant).create(**kwargs)` |
-| Read (all) | `code-sandboxes list [-v <variant>]` | `get_manager(variant).list()` |
+| Read (all) | `code-sandboxes ls [-v <variant>]` | `get_manager(variant).list()` |
 | Read (one) | `code-sandboxes get <id> -v <variant>` | `get_manager(variant).get(id)` |
 | Update | `code-sandboxes update <id> -v <variant> [...]` | `get_manager(variant).update(id, **changes)` |
 | Delete | `code-sandboxes delete <id> -v <variant>` | `get_manager(variant).delete(id)` |
@@ -215,11 +215,11 @@ from the CLI or from Python. Every variant answers the same four verbs:
 
 ```bash
 # Every variant that answers, in one table
-code-sandboxes list
+code-sandboxes ls
 
 # One variant
-code-sandboxes list -v kaggle
-code-sandboxes list -v modal
+code-sandboxes ls -v kaggle
+code-sandboxes ls -v modal
 
 # One sandbox, with its live status
 code-sandboxes get sb-XXXX -v modal
@@ -248,7 +248,7 @@ code-sandboxes environments
 ```
 
 Results are rendered as tables (via [rich](https://rich.readthedocs.io/)). When
-`list` is asked for every variant, a variant that cannot answer — no
+`ls` is asked for every variant, a variant that cannot answer — no
 credentials, no daemon, no runtime URL — is skipped with the reason printed
 below the table instead of hiding the ones that answered.
 
@@ -306,7 +306,7 @@ than silently doing nothing.
 
 Cloudflare notes: `create`, `get` and `delete` are answered; `list` is **not**.
 The sandbox bridge exposes a sandbox by its id and has no endpoint that
-enumerates them, so `code-sandboxes list -v cloudflare` raises with that
+enumerates them, so `code-sandboxes ls -v cloudflare` raises with that
 reason instead of answering with an empty list — "none" and "cannot know" are
 different facts, and a management tool that confuses them loses sandboxes.
 

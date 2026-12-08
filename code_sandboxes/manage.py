@@ -37,6 +37,7 @@ Example::
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import time
 from abc import ABC, abstractmethod
@@ -519,7 +520,10 @@ class KaggleSandboxManager(SandboxManager):
         ref = self._qualify(sandbox_id)
         if not any(info.id == ref for info in self.list()):
             return False
-        executor.api.kernels_delete(ref, no_confirm=True)
+        # Kaggle's client prints "Kernel <ref> deleted successfully": the caller
+        # says it, in its own words (a sandbox, not a Kaggle kernel).
+        with contextlib.redirect_stdout(io.StringIO()):
+            executor.api.kernels_delete(ref, no_confirm=True)
         return True
 
     def create(self, code: str = "print('code-sandboxes')", **kwargs: Any) -> SandboxInfo:
@@ -874,7 +878,10 @@ class DatalayerSandboxManager(SandboxManager):
 
     def list(self) -> list[SandboxInfo]:
         client = self._get_client()
-        return [self._info(r) for r in client.list_runtimes()]
+        # A Datalayer runtime is a code sandbox or an agent's runtime: only the sandboxes.
+        return [
+            self._info(r) for r in client.list_runtimes() if getattr(r, "kind", "") == "sandbox"
+        ]
 
     def get(self, sandbox_id: str) -> SandboxInfo | None:
         client = self._get_client()
