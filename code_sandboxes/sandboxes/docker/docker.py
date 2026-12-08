@@ -22,6 +22,7 @@ from ...base import Sandbox, marks_execution
 from ...exceptions import SandboxConfigurationError, SandboxNotStartedError
 from ...interfaces import ISandboxClient
 from ...jupyter_ingress import interrupt_kernel_client
+from ...kernel_ready import DEFAULT_STARTUP_TIMEOUT, wait_for_kernel_ready
 from ...models import (
     CodeError,
     Context,
@@ -176,6 +177,11 @@ class DockerSandbox(Sandbox):
 
         self._client = JupyterKernelClient(server_url=self._server_url, token=self._token)
         self._client.start()
+        wait_for_kernel_ready(
+            self._client,
+            timeout=self.config.timeout or DEFAULT_STARTUP_TIMEOUT,
+            server_url=self._server_url,
+        )
 
         self._default_context = self.create_context("default")
         self._info = SandboxInfo(
