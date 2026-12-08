@@ -32,6 +32,7 @@ import requests
 from ...base import Sandbox, marks_execution
 from ...exceptions import SandboxConfigurationError, SandboxNotStartedError
 from ...interfaces import ISandboxClient
+from ...kernel_ready import DEFAULT_STARTUP_TIMEOUT, wait_for_kernel_ready
 from ...models import (
     CodeError,
     Context,
@@ -48,7 +49,6 @@ from ...models import (
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 0
-DEFAULT_STARTUP_TIMEOUT = 30.0
 
 #: How many of the server's last lines are kept, to quote when it will not
 #: start. Enough for a traceback, not enough to hold a log in memory.
@@ -475,6 +475,11 @@ class JupyterServerSandbox(Sandbox):
         self._client = JupyterKernelClient(**client_kwargs)
 
         self._client.start(path=self._kernel_path)
+        wait_for_kernel_ready(
+            self._client,
+            timeout=self.config.timeout or DEFAULT_STARTUP_TIMEOUT,
+            server_url=self._server_url,
+        )
 
         self._default_context = self.create_context("default")
         self._info = SandboxInfo(
