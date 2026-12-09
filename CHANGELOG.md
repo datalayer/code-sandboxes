@@ -8,6 +8,10 @@
 
 ## Unreleased
 
+## 1.13.0
+
+- Require Python 3.11 or later and test Python 3.11, 3.12, and 3.13.
+
 ## 1.12.6
 
 - core1 and run1 replace prod1 and r1: the Datalayer and Daytona adapters, their tests and the docs name the new hosts (#55).

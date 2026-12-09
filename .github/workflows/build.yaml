@@ -12,7 +12,7 @@ jobs:
     name: Python Build & Test (${{ matrix.python-version }})
     strategy:
       matrix:
-        python-version: ['3.11', '3.12']
+        python-version: ['3.11', '3.12', '3.13']
     uses: ./.github/workflows/reusable-python.yaml
     with:
       python-version: ${{ matrix.python-version }}
