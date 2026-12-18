@@ -57,7 +57,7 @@ from code_sandboxes.environments.spec import parse_environment, spec_digest, spe
 
 BASE = "datalayer/python-cpu@sha256:" + "a" * 64
 FOREIGN = "docker.io/library/python@sha256:" + "b" * 64
-LOCK = f"# datalayer-contract-base: {BASE}\nipykernel==7.3.0 --hash=sha256:{'c' * 64}\n"
+LOCK = f"# datalayer-contract-base: {BASE}\nipykernel==7.4.0 --hash=sha256:{'c' * 64}\n"
 ENVIRONMENTS = Path(__file__).parents[1] / "code_sandboxes" / "environments"
 
 
@@ -220,7 +220,7 @@ class TestTheReviewsFindings:
             name = "fake"
 
             def solve(self, request, log=None):
-                return ResolveOutcome(lock_text="ipykernel==7.3.0\n", python_version="3.12")
+                return ResolveOutcome(lock_text="ipykernel==7.4.0\n", python_version="3.12")
 
         spec = image_source("python:3.12-slim")
         spec["spec"]["language"]["version"] = "3.13"
@@ -234,7 +234,7 @@ class TestTheReviewsFindings:
         text = BuildkitResolveRunner(buildctl="/usr/bin/true").dockerfile(
             ResolveRequest(
                 python_version="3.13",
-                requirements=("ipykernel==7.3.0",),
+                requirements=("ipykernel==7.4.0",),
                 constraints=(),
                 indexes=(),
                 base_reference=FOREIGN,

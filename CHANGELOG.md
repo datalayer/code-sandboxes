@@ -8,6 +8,11 @@
 
 ## Unreleased
 
+## 1.13.1
+
+- The `datalayer/python-cpu` `2026.09` channel is repinned to a base rebuilt on jupyter-python 0.2.6: kernels start in the contract's working directory (`/home/datalayer`), so the smoke test's identity check passes again, and the base's system packages are upgraded, so the scan no longer blocks every build on a critical finding the base itself carried. The channel's apt snapshot moves to `20261218T060000Z`.
+- The sandbox contract pins `ipykernel==7.4.0`.
+
 ## 1.13.0
 
 - Require Python 3.11 or later and test Python 3.11, 3.12, and 3.13.

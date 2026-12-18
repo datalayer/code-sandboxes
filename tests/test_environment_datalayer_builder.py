@@ -37,7 +37,7 @@ LOCK = (
     "# python: 3.13\n"
     "# datalayer-apt: gdal-bin=3.8.4+dfsg-3build2\n"
     "# datalayer-apt: libgdal34=3.8.4+dfsg-3build2\n"
-    "# datalayer-protected: ipykernel==7.3.0\n"
+    "# datalayer-protected: ipykernel==7.4.0\n"
     "geopandas==1.1.1 \\\n    --hash=sha256:" + "cd" * 32 + "\n"
     "rasterio==1.4.3 \\\n    --hash=sha256:" + "ef" * 32 + "\n"
 )
@@ -50,7 +50,7 @@ CONDA_LOCK = (
     "# Resolved by Datalayer (PLAN_ENV.md D-9). Do not edit: a change makes a new version.\n"
     "# python: 3.13\n"
     "# platform: linux-64\n"
-    "# datalayer-pip: ipykernel==7.3.0\n"
+    "# datalayer-pip: ipykernel==7.4.0\n"
     "@EXPLICIT\n"
     "https://conda.anaconda.org/conda-forge/linux-64/gdal-3.8.4-py313.conda#" + "ab" * 32 + "\n"
 )
@@ -298,7 +298,7 @@ class TestTheDockerfileItGenerates:
         # The header's own pip layer, installed with pip after the conda layer.
         pip = dockerfile.index("uv pip install --system")
         assert micromamba < pip
-        assert "ipykernel==7.3.0" in dockerfile
+        assert "ipykernel==7.4.0" in dockerfile
         # A conda source never runs the pip-lock `uv pip sync`.
         assert "uv pip sync" not in dockerfile
 

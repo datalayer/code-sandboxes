@@ -129,19 +129,15 @@ APPROVED_BASES: dict[str, ApprovedBase] = {
                     # `.spec.VARIANTS`, spelled out: `spec` imports from this
                     # module, so importing it back here would be circular.
                     ("datalayer", "e2b", "daytona", "modal"),
-                    # 2026-09-16: kernels now start in the contract's own
-                    # working directory. The image already declared `WORKDIR
-                    # /home/datalayer/content`, but a kernel's cwd is the
-                    # Jupyter server's to choose, and jupyter-python's config
-                    # roots it at `$HOME` — so every environment's kernel ran
-                    # in `/home/datalayer` and Appendix B check 2 read "cwd is
-                    # '/home/datalayer', not '/home/datalayer/content'". The
-                    # contract layer now sets `MappingKernelManager.root_dir`,
-                    # which moves the kernel without moving the file browser.
-                    "sha256:122d3e31f5e2507251457cbf47871c39ac1753adb1d83777ab0743fa11cd6148",
+                    # jupyter-python 0.2.6 and the contract layer: the kernel's
+                    # working directory is the contract's (`/home/datalayer`),
+                    # ipykernel is the contract's pin, and the system packages
+                    # are upgraded, so the scan finds no fixable critical in
+                    # what the base itself carries (linux-libc-dev among them).
+                    "sha256:af797ddf7960db280f6cdfb46746bd1e67328106a3a5459292e76b8c15f440b8",
                 )
             },
-            snapshots={"2026.09": "20260916T120000Z"},
+            snapshots={"2026.09": "20261218T060000Z"},
         ),
         # E2-17: jupyter-python-cuda:0.3.2 (jupyter-python 0.2.2 and CUDA 12.8's
         # compiler and runtime headers, pinned) plus the same layer, released
