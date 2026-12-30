@@ -73,7 +73,7 @@ def test_the_2026_09_channel_of_python_cpu_resolves_the_digest_its_release_pushe
     starts kernels in `/home/datalayer` (E1-05, Appendix B check 2).
     """
     ref = "datalayer/python-cpu"
-    digest = "sha256:122d3e31f5e2507251457cbf47871c39ac1753adb1d83777ab0743fa11cd6148"
+    digest = "sha256:af797ddf7960db280f6cdfb46746bd1e67328106a3a5459292e76b8c15f440b8"
     assert APPROVED_BASES[ref].channels == {"2026.09": dict.fromkeys(VARIANTS, digest)}
     assert resolve_base(ref, "2026.09", variant) == digest
 
@@ -137,7 +137,7 @@ def test_the_2026_09_channel_of_python_cpu_pins_apt_to_its_snapshot() -> None:
     Moves with the channel, like the digest above, and had rotted the same
     way — left on 2026-09-14's id after the channel moved to 2026-09-16's.
     """
-    assert channel_snapshot("datalayer/python-cpu", "2026.09") == "20260916T120000Z"
+    assert channel_snapshot("datalayer/python-cpu", "2026.09") == "20261218T060000Z"
     assert channel_snapshot("datalayer/python-cuda", "2026.09") == "20260918T150000Z"
     assert channel_snapshot("datalayer/nothing", "2026.09") == ""
 

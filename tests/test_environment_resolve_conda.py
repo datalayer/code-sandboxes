@@ -210,11 +210,11 @@ class TestReadingThePipExport:
             "  - gdal=3.9.2\n"
             "  - pip:\n"
             "    - shapely==2.0.6\n"
-            "    - ipykernel==7.3.0\n"
+            "    - ipykernel==7.4.0\n"
         )
         assert pip_requirements_from_env_yaml(export) == (
             "shapely==2.0.6",
-            "ipykernel==7.3.0",
+            "ipykernel==7.4.0",
         )
 
     def test_an_export_without_a_pip_section_is_an_empty_layer(self) -> None:
@@ -253,7 +253,7 @@ class TestMergingThePipLayer:
         env = parse_conda_environment(A_YAML)
         merged = merge_conda_pip(env)
         rendered = rendered_environment(env, merged, python_version="3.13")
-        assert "ipykernel==7.3.0" in rendered
+        assert "ipykernel==7.4.0" in rendered
         assert "shapely==2.0.6" in rendered
 
 
@@ -300,7 +300,7 @@ class TestTheLock:
         # The header carries the complete pip layer: the user's own pip
         # requirement and the protected pin the resolver forced over it.
         assert "# datalayer-pip: shapely==2.0.6" in document["content"]
-        assert "# datalayer-pip: ipykernel==7.3.0" in document["content"]
+        assert "# datalayer-pip: ipykernel==7.4.0" in document["content"]
         assert "@EXPLICIT" in document["content"]
         again = conda_lock_document(
             CondaResolveOutcome(lock_text=EXPLICIT_LOCK),
@@ -538,7 +538,7 @@ class TestResolvingACondaVersion:
         )
         assert runner.request is not None
         assert "python=3.13" in runner.request.environment_yml
-        assert "ipykernel==7.3.0" in runner.request.environment_yml
+        assert "ipykernel==7.4.0" in runner.request.environment_yml
 
     def test_a_missing_package_propagates_as_package_not_found(self) -> None:
         runner = RecordedRunner(parse_conda_failure(CONDA_MISSING))

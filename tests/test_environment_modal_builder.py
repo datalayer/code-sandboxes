@@ -40,7 +40,7 @@ BASE = "environments/base/python-cpu@sha256:" + "bb" * 32
 LOCK = (
     "# Resolved by Datalayer (PLAN_ENV.md D-9). Do not edit: a change makes a new version.\n"
     "# python: 3.13\n"
-    "# datalayer-protected: ipykernel==7.3.0\n"
+    "# datalayer-protected: ipykernel==7.4.0\n"
     "geopandas==1.1.1 \\\n    --hash=sha256:" + "cd" * 32 + "\n"
 )
 APT_LOCK = LOCK + "# datalayer-apt: gdal-bin=3.8.4+dfsg-3build2\n"
@@ -51,7 +51,7 @@ CONDA_LOCK = (
     "# Resolved by Datalayer (PLAN_ENV.md D-9). Do not edit: a change makes a new version.\n"
     "# python: 3.13\n"
     "# platform: linux-64\n"
-    "# datalayer-pip: ipykernel==7.3.0\n"
+    "# datalayer-pip: ipykernel==7.4.0\n"
     "@EXPLICIT\n"
     "https://conda.anaconda.org/conda-forge/linux-64/gdal-3.8.4-py313.conda#" + "ab" * 32 + "\n"
 )
@@ -583,7 +583,7 @@ class TestBuildingAnImage:
         [mamba] = calls_named(image, "micromamba_install")
         assert mamba.kwargs["spec_file"] == "/opt/datalayer/lock.txt"
         [pip] = calls_named(image, "pip_install")
-        assert "ipykernel==7.3.0" in pip.args
+        assert "ipykernel==7.4.0" in pip.args
         mamba_at = image.calls.index(mamba)
         pip_at = image.calls.index(pip)
         assert mamba_at < pip_at

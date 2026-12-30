@@ -286,7 +286,7 @@ class ProtectedPin:
     """The canonical name, as :func:`packaging.utils.canonicalize_name` writes it."""
 
     requirement: str
-    """The constraint as the file spells it: ``ipykernel==7.3.0``."""
+    """The constraint as the file spells it: ``ipykernel==7.4.0``."""
 
     version: str | None
     """The version it pins, when it pins exactly one."""
