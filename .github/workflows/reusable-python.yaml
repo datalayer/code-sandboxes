@@ -52,6 +52,8 @@ on:
 jobs:
   python-checks:
     runs-on: ubuntu-latest
+    # A few minutes is what a job takes: one that hangs ends here.
+    timeout-minutes: 8
 
     steps:
       - name: Install system dependencies
@@ -69,6 +71,9 @@ jobs:
           version: latest
           python-version: ${{ inputs.python-version }}
           activate-environment: true
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+          cache-suffix: ${{ inputs.install-extras }}
 
       - name: Install dependencies
         run: |
@@ -90,6 +95,9 @@ jobs:
       - name: Run tests
         if: inputs.run-tests
         run: ${{ inputs.test-command }}
+        env:
+          # Coverage measured by the interpreter itself, where it can (3.12 on).
+          COVERAGE_CORE: ${{ inputs.python-version != '3.11' && 'sysmon' || '' }}
 
       - name: Run mypy
         if: inputs.run-mypy
