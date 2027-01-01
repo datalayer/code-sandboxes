@@ -128,7 +128,7 @@ def test_jupyter_server_ends_the_server_it_started(monkeypatch):
     started: list[subprocess.Popen] = []
 
     def start_process(workdir, port):
-        sandbox._server_process = subprocess.Popen(
+        sandbox._server_process = subprocess.Popen(  # noqa: S603 — a fixed command, no shell
             [sys.executable, "-c", "import time; time.sleep(60)"],
             start_new_session=True,
         )
