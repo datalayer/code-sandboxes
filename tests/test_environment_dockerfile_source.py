@@ -2,6 +2,9 @@
 #
 # BSD 3-Clause License
 
+# The SDK is asked for before what imports it.
+# ruff: noqa: E402
+
 """A `dockerfile` source, from validate to both builders (PLAN_ENV.md E3-03).
 
 The author's Dockerfile names its base in `FROM`; that base, named by its

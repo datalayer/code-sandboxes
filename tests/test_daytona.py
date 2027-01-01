@@ -14,6 +14,7 @@ have been asked.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 
 import pytest
@@ -351,7 +352,15 @@ def test_a_context_daytona_ended_is_made_again_for_the_next_run(start):
     assert sandbox._sandbox.interpreter.made == 2
 
 
-def test_environment_variables_last_for_one_run(start):
+@pytest.fixture
+def own_environ(monkeypatch):
+    """The stand-in runs cells in this process: its environment, kept to one test."""
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("TOKEN", raising=False)
+    monkeypatch.delenv("KEPT", raising=False)
+
+
+def test_environment_variables_last_for_one_run(start, own_environ):
     sandbox = start()
     sandbox.run_code("import os; os.environ['KEPT'] = 'before'")
 
@@ -362,7 +371,7 @@ def test_environment_variables_last_for_one_run(start):
     assert [name for name in names if name.startswith("_code_sandboxes")] == []
 
 
-def test_environment_variables_are_put_back_after_a_failure(start):
+def test_environment_variables_are_put_back_after_a_failure(start, own_environ):
     sandbox = start()
 
     sandbox.run_code("raise ValueError", envs={"TOKEN": "t"})
