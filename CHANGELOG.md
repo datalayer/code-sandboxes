@@ -6,7 +6,7 @@
 
 # Changelog
 
-## Unreleased
+## 1.14.1
 
 - **A start that fails leaves nothing running**, on the `docker`,
   `jupyter-server`, `datalayer` and `coreweave` variants. The container, the
