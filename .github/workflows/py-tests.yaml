@@ -37,7 +37,7 @@ jobs:
     uses: ./.github/workflows/reusable-python.yaml
     with:
       python-version: ${{ matrix.python-version }}
-      install-extras: test,datalayer
+      install-extras: test,datalayer,daytona
       extra-packages: dbus-python keyring secretstorage
       run-tests: true
       test-command: pytest tests/ --cov=code_sandboxes --cov-report term-missing

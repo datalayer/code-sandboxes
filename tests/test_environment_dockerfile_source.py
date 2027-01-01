@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import pytest
 
+pytest.importorskip("daytona.v2")
+
 from code_sandboxes.environments.bases import ApprovedBase
 from code_sandboxes.environments.contract import (
     dockerfile_base,
