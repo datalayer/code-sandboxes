@@ -24,9 +24,9 @@ from code_sandboxes.environments.errors import EnvironmentsError
 from code_sandboxes.environments.resolve import COVERAGE_PREFIX, resolve_environment
 from code_sandboxes.environments.spec import validate_environment
 
+from . import fake_daytona as fakes
 from .test_environment_datalayer_builder import a_builder as a_datalayer_builder
 from .test_environment_datalayer_builder import a_request as a_datalayer_request
-from .test_environment_daytona_builder import FakeDaytonaModule, calls_named
 from .test_environment_daytona_builder import a_builder as a_daytona_builder
 from .test_environment_daytona_builder import a_request as a_daytona_request
 from .test_environment_resolve import A_LOCK, BASES, RecordedRunner, a_spec
@@ -200,30 +200,30 @@ class TestTheDatalayerBuilder:
 
 
 class TestTheDaytonaBuilder:
-    def image(self, request):
-        daytona = FakeDaytonaModule()
-        a_daytona_builder(daytona=daytona).build(request)
-        return daytona.client.snapshot.create_calls[0].args[0].image
+    @pytest.fixture
+    def dockerfile(self, monkeypatch):
+        """The Dockerfile Daytona is sent for a request."""
+        project = fakes.fake_daytona(monkeypatch)
 
-    def test_starts_from_the_authors_dockerfile_pinned_to_the_resolved_base(self) -> None:
+        def of(request):
+            a_daytona_builder().build(request)
+            return project.v2.images.dockerfiles[-1]
+
+        return of
+
+    def test_the_authors_dockerfile_on_the_resolved_base_with_the_lock_over_it(
+        self, dockerfile
+    ) -> None:
         request = a_daytona_request(
             spec={"build": {"source": "dockerfile", "dockerfile": {"content": AUTHORED}}}
         )
-        image = self.image(request)
-        [start] = calls_named(image, "from_dockerfile")
-        assert f"FROM {request.resolved_base} AS build" in start.kwargs["content"]
-        assert not calls_named(image, "base")
+        text = dockerfile(request)
+        assert f"FROM {request.resolved_base} AS build" in text
+        assert "RUN uv pip install --system --require-hashes" in text
+        assert "uv pip sync" not in text
 
-    def test_installs_the_lock_rather_than_syncing_it(self) -> None:
-        request = a_daytona_request(
-            spec={"build": {"source": "dockerfile", "dockerfile": {"content": AUTHORED}}}
-        )
-        runs = [call.args[0] for call in calls_named(self.image(request), "run_commands")]
-        assert any(run.startswith("uv pip install --system --require-hashes") for run in runs)
-        assert not any("uv pip sync" in run for run in runs)
-
-    def test_a_packages_source_still_starts_from_the_base_and_syncs(self) -> None:
-        image = self.image(a_daytona_request())
-        assert calls_named(image, "base") and not calls_named(image, "from_dockerfile")
-        runs = [call.args[0] for call in calls_named(image, "run_commands")]
-        assert any("uv pip sync" in run for run in runs)
+    def test_a_packages_source_still_starts_from_the_base_and_syncs(self, dockerfile) -> None:
+        request = a_daytona_request()
+        text = dockerfile(request)
+        assert text.startswith(f"FROM {request.resolved_base}\n")
+        assert "uv pip sync" in text

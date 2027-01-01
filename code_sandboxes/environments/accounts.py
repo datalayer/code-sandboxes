@@ -5,7 +5,7 @@
 """Whose provider account an artifact lives in (PLAN_ENV.md, D-8, E2-01).
 
 A managed-variant build runs with the **environment owner's** provider
-secret — their E2B team, their Daytona organization, their Modal workspace —
+secret — their E2B team, their Daytona project, their Modal workspace —
 and the artifact it produces exists only there. So a launch has to answer a
 question the artifact's reference cannot: *are the credentials in this
 caller's hands the ones that can see it?* A template id from another team is
@@ -17,12 +17,12 @@ anything:
 
 - **A fingerprint is derived from the credentials themselves.** The account's
   own identifier when the caller's configuration names one — Daytona's
-  organization, Modal's workspace — and otherwise a digest of the credential
+  project, Modal's workspace — and otherwise a digest of the credential
   that opens the account. A digest identifies the account exactly (the same
   key always answers the same thing) and reveals nothing.
 - **An account answers to several names**, so both sides compute the whole set
   and a match on any one is a match. That is what lets an artifact recorded
-  before the organization was configured still launch after it is.
+  before the project was configured still launch after it is.
 - **No provider call.** Asking E2B who a key belongs to would make a launch
   wait on a third party to decide whether it may proceed, and would need a
   credential scope the launch path does not otherwise need.
@@ -54,9 +54,9 @@ __all__ = [
 #: so. Read from the same variables the SDKs read, so a deployment that can
 #: reach a provider can also name its account there — nothing extra to set.
 ACCOUNT_VARIABLES: dict[str, tuple[str, ...]] = {
-    # Daytona takes the organization explicitly, and a JWT credential is only
+    # Daytona takes the project explicitly, and a JWT credential is only
     # usable with it.
-    "daytona": ("DAYTONA_ORGANIZATION_ID",),
+    "daytona": ("DAYTONA_PROJECT_ID",),
     # Modal names the workspace in its profile; `MODAL_WORKSPACE` is what a
     # deployment sets when it holds several.
     "modal": ("MODAL_WORKSPACE", "MODAL_PROFILE"),
@@ -94,7 +94,7 @@ def account_fingerprints(variant: str, secrets: Mapping[str, str] | None) -> tup
     `("daytona:org-42", "daytona:cred-1f2e3d4c5b6a7980")` — the organization
     the caller named, and the digest of the key that opens it. A build records
     the first; a launch compares against all of them, so an artifact recorded
-    before the organization was configured still launches after it is.
+    before the project was configured still launches after it is.
 
     Empty when the secrets open no account of this variant, which is a
     refusal and not a pass: see the module docstring.

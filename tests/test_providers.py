@@ -166,7 +166,6 @@ def test_kaggle_and_daytona_gpu_are_disabled_and_kept():
     assert all(env["disabled"] for env in kaggle.values())
     assert daytona["daytona-gpu"]["disabled"] is True
     assert daytona["daytona-default"]["disabled"] is False
-    assert daytona["daytona-gpu-spot"]["disabled"] is False
 
 
 def test_an_environment_is_offered_unless_it_says_otherwise():

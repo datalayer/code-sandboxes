@@ -811,12 +811,10 @@ class TestWhatIsAttestedAndWhatIsNot:
     def _artifact(self, variant: str, reference: str):
         return SimpleNamespace(variant=variant, immutable_reference=reference)
 
-    def test_a_daytona_snapshot_is_not_attested(self) -> None:
-        """Its reference is a uuid, and attesting it anyway failed the first
-        real Daytona build *after* the snapshot was already built
-        (2026-09-17)."""
+    def test_a_daytona_image_is_not_attested(self) -> None:
+        """Its reference is an id of Daytona's, which no OCI registry knows."""
         answer = attest_artifact(
-            artifact=self._artifact("daytona", "51d10ab0-d98d-4117-bdb5-918e98646c92"),
+            artifact=self._artifact("daytona", "img_51d10ab0d98d"),
             size_bytes=1234,
         )
         assert answer["scan_summary"] == {}

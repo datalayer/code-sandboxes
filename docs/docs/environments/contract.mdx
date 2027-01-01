@@ -5,7 +5,7 @@ description: What an artifact must be to run as a Datalayer Code Sandbox, sandbo
 
 # `sandbox-contract/v1`
 
-An artifact — an OCI image, an E2B template build, a Daytona snapshot, a Modal image — is usable as a Code Sandbox on any variant if and only if it satisfies this contract. Every Environment build ends by checking it, and a launcher refuses an artifact whose contract version it does not support.
+An artifact — an OCI image, an E2B template build, a Daytona image, a Modal image — is usable as a Code Sandbox on any variant if and only if it satisfies this contract. Every Environment build ends by checking it, and a launcher refuses an artifact whose contract version it does not support.
 
 This page is generated from `code_sandboxes/environments/contract.py`: change the contract there, then run `python -m code_sandboxes.environments contract --markdown docs/docs/environments/contract.mdx`.
 

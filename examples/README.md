@@ -128,7 +128,7 @@ Notes by variant:
   (`CWSANDBOX_BASE_URL` for another control plane).
 - `datalayer`: requires Datalayer runtime credentials/config.
 - `daytona`: requires `code-sandboxes[daytona]` and `DAYTONA_API_KEY` (or
-  `DAYTONA_JWT_TOKEN` with `DAYTONA_ORGANIZATION_ID`).
+  `DAYTONA_JWT_TOKEN` with `DAYTONA_PROJECT_ID`).
 - `docker`: requires Docker support and a Docker image (for example `code-sandboxes-jupyter:latest`).
 - `e2b`: requires `code-sandboxes[e2b]` and `E2B_API_KEY` (`E2B_DOMAIN` for a
   self-hosted cluster).

@@ -13,7 +13,7 @@ a service hold them: the provider-specific builders live in
 :func:`get_builder`, the way ``manage.get_manager`` loads a manager.
 
 An artifact is referenced by what the provider cannot change underneath it —
-an OCI digest, an E2B build id, a Daytona snapshot id, a Modal image id —
+an OCI digest, an E2B build id, a Daytona image id, a Modal image id —
 never by a name or a tag, which every provider lets move.
 """
 
@@ -255,7 +255,7 @@ class EnvironmentBuilder(Protocol):
 #: refuses to launch an artifact, and `test_environment_builders.py` says so.
 LAUNCH_ARGUMENTS: dict[str, str] = {
     "e2b": "template",
-    "daytona": "snapshot",
+    "daytona": "image",
     "modal": "image_id",
 }
 
@@ -266,7 +266,7 @@ def launch_arguments(
     """What launching this artifact means to its variant (PLAN_ENV.md E2-02).
 
     One neutral reference in, one variant's own argument out: E2B launches a
-    template build, Daytona a snapshot id, Modal an image id. A caller that
+    template build, Daytona and Modal an image id. A caller that
     has an artifact should not have to know which.
 
     The Datalayer variant is deliberately not here. A sandbox of it is started

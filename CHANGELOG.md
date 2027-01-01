@@ -8,6 +8,37 @@
 
 ## Unreleased
 
+## 1.14.0
+
+- **The `daytona` variant runs on Daytona's v2 API**, and on nothing else. It
+  needs `daytona>=2.24,<3`. The API key stays the same. A start from an
+  existing image and a run without callbacks or `envs` are one request each.
+- **Breaking, Daytona.** Each of these is refused with the name of what
+  replaces it:
+  - `target=` is now `region=`, `organization_id=` is `project_id=`, and
+    `snapshot=` is `image=`. `api_url=` is gone. `DAYTONA_TARGET` and
+    `DAYTONA_API_URL` are refused when they are set.
+  - A JWT needs `DAYTONA_PROJECT_ID`. `DAYTONA_ORGANIZATION_ID` is not read.
+  - `image=` is the name or the id of an image, or a `daytona.v2.ImageBuilder`.
+  - `spot=True` with a GPU: Daytona has GPUs on demand only. The
+    `daytona-gpu-spot` environment is removed.
+  - The GPUs are `H100`, `RTX-PRO-6000`, `T4` and `GB10`. `H200`, `RTX-4090` and
+    `RTX-5090` are gone.
+  - `max_lifetime` is 24 hours at most, and cannot be turned off.
+- **No Daytona sandbox is left behind.** Each is created with an idle timeout and
+  a lifetime that deletes it in any state, a stopped one included. A start that
+  fails deletes what it made.
+- **More from a Daytona run.** Figures, HTML and the other rich results come
+  back, `interrupt()` interrupts and keeps the variables, and output reaches
+  `on_stdout` and `on_stderr` while the run lasts.
+- **Environments build a Daytona image**, where they built a snapshot, and the
+  launch argument is `image`. A Daytona image holds no CPU, memory, GPU or
+  region: pass them at launch. An artifact built as a snapshot has to be built
+  again. `build_artifact` for Daytona takes `image_name`, where it took
+  `snapshot_name`.
+- A failure reported by a variant through the base class raises
+  `SandboxExecutionError` with its reason, where it raised a `TypeError`.
+
 ## 1.13.1
 
 - The `datalayer/python-cpu` `2026.09` channel is repinned to a base rebuilt on jupyter-python 0.2.6: kernels start in the contract's working directory (`/home/datalayer`), so the smoke test's identity check passes again, and the base's system packages are upgraded, so the scan no longer blocks every build on a critical finding the base itself carried. The channel's apt snapshot moves to `20261218T060000Z`.

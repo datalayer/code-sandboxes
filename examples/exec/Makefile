@@ -3,7 +3,7 @@
 PYTHON ?= python
 ARGS ?=
 
-.PHONY: all eval docker jupyter-server monty google-colab kaggle kaggle-gpu modal modal-gpu daytona daytona-gpu daytona-gpu-spot datalayer e2b coreweave coreweave-gpu cloudflare
+.PHONY: all eval docker jupyter-server monty google-colab kaggle kaggle-gpu modal modal-gpu daytona daytona-gpu datalayer e2b coreweave coreweave-gpu cloudflare
 
 all: eval docker jupyter-server monty google-colab modal daytona datalayer e2b coreweave cloudflare
 
@@ -46,22 +46,15 @@ modal-gpu: ## Modal example on a GPU (MODAL_GPU flavor, default T4)
 
 daytona: ## Daytona example (CPU)
 	@echo "==> Daytona example (CPU)"
-	@echo "    auth: DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_ORGANIZATION_ID"
+	@echo "    auth: DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_PROJECT_ID"
 	$(PYTHON) daytona_sandbox_example.py $(ARGS)
 
 daytona-gpu: ## Daytona example on a GPU (DAYTONA_GPU flavor, default H100)
 	@echo "==> Daytona example (GPU: $${DAYTONA_GPU:-H100})"
-	@echo "    A GPU sandbox is built from an image rather than the default"
-	@echo "    snapshot, so it takes longer to come up. The run fails unless"
+	@echo "    A GPU sandbox starts from an image made on the way, so it"
+	@echo "    takes longer to come up. The run fails unless"
 	@echo "    nvidia-smi lists a device in the sandbox."
 	DAYTONA_GPU=$${DAYTONA_GPU:-H100} $(PYTHON) daytona_sandbox_example.py --gpu "$${DAYTONA_GPU:-H100}" $(ARGS)
-
-daytona-gpu-spot: ## Daytona example on a SPOT GPU (DAYTONA_GPU flavor, default H100,H200)
-	@echo "==> Daytona example (spot GPU: $${DAYTONA_GPU:-H100,H200})"
-	@echo "    Preemptible capacity: cheaper, outside the GPU quota, and"
-	@echo "    reclaimed without warning. Creation fails at once when there"
-	@echo "    is none free — there is no queue to wait in."
-	DAYTONA_GPU=$${DAYTONA_GPU:-H100,H200} $(PYTHON) daytona_sandbox_example.py --gpu "$${DAYTONA_GPU:-H100,H200}" --spot $(ARGS)
 
 datalayer:
 	$(PYTHON) datalayer_sandbox_example.py

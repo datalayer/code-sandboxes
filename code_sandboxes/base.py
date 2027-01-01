@@ -604,8 +604,8 @@ class Sandbox(ABC):
 
         if artifact is not None:
             # One neutral reference, translated into the argument its variant
-            # takes: a template build for E2B, a snapshot for Daytona, an
-            # image id for Modal (PLAN_ENV.md E2-02). A caller holding an
+            # takes: a template build for E2B, an image id for Daytona
+            # and for Modal. A caller holding an
             # Environment's artifact should not have to know which. What the
             # caller passed itself wins, so naming both is not a surprise.
             from .environments.builders import launch_arguments
@@ -1059,7 +1059,9 @@ class Sandbox(ABC):
         if not execution.execution_ok:
             from .exceptions import SandboxExecutionError
 
-            raise SandboxExecutionError(execution.execution_error or "Sandbox execution failed")
+            raise SandboxExecutionError(
+                "SandboxError", execution.execution_error or "Sandbox execution failed"
+            )
         if execution.code_error:
             from .exceptions import VariableNotFoundError
 

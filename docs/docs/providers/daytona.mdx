@@ -6,21 +6,21 @@ title: Daytona
 # Daytona
 
 Runs code in a [Daytona](https://www.daytona.io/docs/) sandbox — an isolated
-cloud sandbox that starts in well under a second.
+cloud sandbox that starts in a second or two.
 
 State **persists** between calls. The variant drives the sandbox's code
-interpreter (`sandbox.code_interpreter`), which holds one Python namespace per
-context, rather than `process.code_run`, which is a fresh process per snippet:
+interpreter (`sandbox.interpreter`), which holds one Python namespace per
+context, rather than `sandbox.process`, which is a fresh process per command:
 
 ```python
 sandbox.run_code("x = 40")
 sandbox.run_code("x + 2").text  # "42"
 ```
 
-- **Requirements:** `code-sandboxes[daytona]` (installs `daytona`).
-- **Parameters:** `api_key`, `api_url`, `target`, `jwt_token`,
-  `organization_id`, `snapshot`, `image`, `python_version`, `gpu_count`,
-  `spot`, `delete_on_stop`.
+- **Requirements:** `code-sandboxes[daytona]` (installs `daytona` 2.24 or
+  later). Only the v2 API of Daytona is used.
+- **Parameters:** `api_key`, `jwt_token`, `project_id`, `region`, `image`,
+  `python_version`, `gpu_count`, `spot`, `delete_on_stop`.
 
 ## How To Obtain Daytona Credentials
 
@@ -29,22 +29,35 @@ sandbox.run_code("x + 2").text  # "42"
    ```bash
    export DAYTONA_API_KEY="dtn_..."
    ```
-3. Optionally point at another deployment or region:
-   ```bash
-   export DAYTONA_API_URL="https://app.daytona.io/api"   # the default
-   export DAYTONA_TARGET="eu"                            # your default region otherwise
-   ```
 
-JWT authentication works too, and then the organization has to be named
-alongside it: `DAYTONA_JWT_TOKEN` with `DAYTONA_ORGANIZATION_ID`.
+The key belongs to one Daytona project, and needs the permissions to read,
+write and delete sandboxes. Making an image (`python_version=`, a GPU, an
+[Environment](/environments)) needs the same for images, mounting a volume the
+same for volumes, and building an Environment the same for registries.
 
-Every one of these can be passed to the sandbox instead of exported. What is
-left out is read from the environment by the Daytona SDK, so passing nothing is
-not the same as passing `None`:
+JWT authentication works too, and then the project has to be named alongside
+it: `DAYTONA_JWT_TOKEN` with `DAYTONA_PROJECT_ID`.
+
+Every one of these can be passed to the sandbox instead of exported, and the
+region is an argument:
 
 ```python
-Sandbox.create(variant="daytona", api_key="dtn_...", target="eu")
+Sandbox.create(variant="daytona", api_key="dtn_...", region="eu")
 ```
+
+### Settings that are refused
+
+An argument or a variable that no longer chooses anything is refused with the
+name of what does, rather than ignored:
+
+| Refused | Use |
+|---|---|
+| `target=`, `DAYTONA_TARGET` | `region=` |
+| `organization_id=` | `project_id=` |
+| `snapshot=` | `image=` |
+| `api_url=`, `DAYTONA_API_URL` | nothing: the SDK knows the address of the v2 API |
+
+`DAYTONA_ORGANIZATION_ID` is not read. With a JWT, set `DAYTONA_PROJECT_ID`.
 
 ## Usage
 
@@ -70,11 +83,50 @@ with Sandbox.create(variant="daytona") as sandbox:
     sandbox.run_code("secret", context=other).code_error.name  # "NameError"
 ```
 
+### Output as it comes
+
+Daytona answers a run once, at its end. When `on_stdout` or `on_stderr` is
+given and the run lasts more than a quarter of a second, its output is followed
+on the side and the callbacks are made while it runs. A shorter run, or one
+without callbacks, costs one request.
+
+### Interrupting
+
+`sandbox.interrupt()` sends the interpreter the interrupt a notebook would: the
+run ends, and the variables stay. A run that reaches its `timeout` ends the same
+way, and answers with `execution_ok=False` and the time it was given.
+
+### What it starts from
+
+Daytona's default image, unless told otherwise:
+
+```python
+# An image the project has, by name or by id.
+Sandbox.create(variant="daytona", image="python-3.12-slim")
+
+# The official Python image of a version.
+Sandbox.create(variant="daytona", python_version="3.12")
+
+# An image described here, and made on the way.
+from daytona.v2 import ImageBuilder
+
+builder = ImageBuilder.from_registry("python:3.12-slim").pip_install("polars")
+Sandbox.create(variant="daytona", image=builder)
+```
+
+The last two make their image before the sandbox, which takes longer than a start
+from an image the project already has, and Daytona drops such an image after a
+week unused. For sandboxes you start often, build the image once and name it.
+Daytona v2 keeps the word *snapshot* for a
+saved running sandbox, which this variant does not use.
+
+`cpu` and `memory` are both what is reserved and what may be reached. They need
+no image of their own, and do not slow a start.
+
 ### GPUs
 
-Daytona's own flavours — `H100`, `H200`, `RTX-PRO-6000`, `RTX-4090`,
-`RTX-5090`. A name Daytona does not have is refused before any sandbox is
-created, naming the ones it does:
+Daytona's own flavours: `H100`, `RTX-PRO-6000`, `T4` and `GB10`. A name Daytona
+does not have is refused before any sandbox is created, naming the ones it does:
 
 ```python
 Sandbox.create(variant="daytona", gpu="H100")
@@ -86,44 +138,29 @@ the first of them it can find, so a workload that runs on either does not fail
 because the better card is busy:
 
 ```python
-Sandbox.create(variant="daytona", gpu="H100,H200,RTX-4090")
+Sandbox.create(variant="daytona", gpu="H100,RTX-PRO-6000")
 ```
 
-A GPU — like any request for `cpu` or `memory` — is a machine specification,
-and Daytona accepts one only when the sandbox is built from an **image**. So
-asking for resources builds from `Image.debian_slim()` instead of starting from
-the default snapshot, and takes longer to come up. Pass `image=` to choose that
-image yourself, or `snapshot=` to start from a snapshot of your organization
-when you need no specification.
+There is no default image for a GPU sandbox, so one that names none starts from
+the official Python image, which is brought in first and takes longer. Name an image that
+has your libraries with `image=`. A GPU sandbox cannot be stopped and kept: it
+is always deleted, `delete_on_stop=False` included.
 
-### Spot GPUs
+### Spot capacity
 
-`spot=True` runs on **preemptible** capacity: far cheaper than on-demand, and
-outside your organization's GPU quota — available capacity is the only limit.
-The price is that Daytona can take the sandbox back at any moment, without
-warning, when on-demand capacity needs it.
+`spot=True` runs on **preemptible** capacity, which is cheaper. The price is
+that Daytona can take the sandbox back at any moment, without warning, when
+on-demand capacity needs it:
 
 ```python
-Sandbox.create(variant="daytona", gpu="H100,H200", spot=True)
+Sandbox.create(variant="daytona", spot=True)
 ```
 
-Spot is GPU-only and is built from an image rather than from a snapshot. Both
-are checked here: `spot=True` without a `gpu=`, or together with a `snapshot=`,
-is refused with the reason rather than coming back as an API error.
+It is for sandboxes **without** a GPU. Daytona has GPUs on demand only, so
+`spot=True` with `gpu=` is refused.
 
-Every GPU sandbox is created as **ephemeral** — `auto_delete_interval=0`, so it
-is deleted rather than kept when it stops. That is Daytona's rule, not this
-package's: it refuses any other value with *"GPU sandboxes must be ephemeral"*.
-It applies to on-demand GPUs as much as to preemptible ones, so a GPU sandbox
-cannot be created detached and picked up later the way a plain one can.
-
-An ordered list of GPUs is worth more on spot than anywhere else — what is
-free changes minute to minute.
-
-#### Surviving preemption
-
-There is no warning and no webhook. What there is, is a timestamp: a reclaimed
-sandbox is marked and stays retrievable for 24 hours. Ask it directly:
+There is no warning and no webhook. What there is, is a timestamp, which you can
+ask for:
 
 ```python
 if sandbox.preempted_at():
@@ -142,21 +179,8 @@ if not result.execution_ok:
 ```
 
 The question costs a round trip, so it is only asked of a sandbox that could
-have been reclaimed at all.
-
-#### Falling back to on-demand
-
-When there is no spot capacity, creation **fails immediately** — there is no
-queue to wait in. Falling back is left to you, deliberately: on-demand costs
-more and counts against your quota, and that is not a decision to make quietly
-on your behalf.
-
-```python
-try:
-    sandbox = Sandbox.create(variant="daytona", gpu="H100", spot=True)
-except Exception:
-    sandbox = Sandbox.create(variant="daytona", gpu="H100")
-```
+have been reclaimed at all. Falling back to on-demand capacity is left to you,
+because it costs more.
 
 ### Network policy
 
@@ -176,43 +200,46 @@ Sandbox.create(
 
 ### Lifecycle
 
-Leaving the `with` block **deletes** the sandbox. Daytona sandboxes otherwise
-outlive the program that made them, and one nobody deletes goes on costing
-storage. Pass `delete_on_stop=False` to stop it instead, leaving it in the
-organization to be started again:
+Leaving the `with` block **deletes** the sandbox. Pass `delete_on_stop=False` to
+stop it instead, leaving its disk in the project to be started again:
 
 ```python
 with Sandbox.create(variant="daytona", delete_on_stop=False) as sandbox:
     sandbox.run_code("open('/tmp/work', 'w').write('kept')")
 ```
 
+A program that dies leaves nothing behind for long, because every sandbox is
+created with two timers that Daytona keeps:
+
+| Setting | Default | What happens |
+|---|---|---|
+| `idle_timeout` | 15 minutes | Deleted after that long unused, or stopped with `delete_on_stop=False`. Daytona's minimum is 60 seconds, and less is raised to it. |
+| `max_lifetime` | 24 hours | Deleted, in any state: a sandbox that was stopped to be kept is deleted then too. |
+
+24 hours is the most Daytona gives. A longer `max_lifetime`, or none, is
+refused. Work that has to outlive the sandbox belongs in a volume.
+
 `code-sandboxes ls -v daytona` shows what is there; see the
-[management guide](/cli#creating-and-managing-sandboxes).
+[management guide](/cli#creating-and-managing-sandboxes). A sandbox can take a
+second or two to appear in the list after it was created.
 
 ### Names and tags
 
-A Daytona name is an address — `daytona.get(name)` — and has to be unique
-within an organization, while the names this package generates are meant to be
-readable and may repeat. So the name and any tags travel as **labels**, next to
-`created-by=code-sandboxes`, which is what tells the sandboxes this package
-made from the rest of the organization's:
+A name is unique within a Daytona project, and asking for one that is taken
+answers with the sandbox that has it, while the names this package generates are
+meant to be readable and may repeat. So the name and any tags travel as
+**labels**, next to `created-by=code-sandboxes`, which is what tells the
+sandboxes this package made from the rest of the project's:
 
 ```python
 Sandbox.create(variant="daytona", name="nightly-report", tags={"team": "ai"})
 ```
 
-## What Is Not Reported
+## What Comes Back
 
-The interpreter answers with stdout, stderr, and the error when the code
-raised. There is no execute_result on the wire, so:
-
-- The value of a trailing expression is captured for you — it is evaluated,
-  bound, and its `repr` carried back on a marked line of stdout that never
-  reaches your logs. That is what makes `result.text` work above.
-- Rich display data — a figure, an HTML repr, a PNG — has no channel at all and
-  is **not** returned. `result.results` only ever holds the text value.
-- There is no interrupt: `sandbox.interrupt()` answers `False`, and a runaway
-  execution is stopped by its timeout.
+The output, the value of the last expression, the rich representations of what
+was displayed (HTML, PNG, and the others a notebook would show) in
+`result.results`, and the error with its traceback when the code raised.
 
 Variables cross as JSON (`get_variable`, `set_variable`, and everything built
 on them such as `sandbox.commands.run`), so a value that cannot be encoded
@@ -229,60 +256,60 @@ sandbox.files.read_bytes("/tmp/data.parquet")
 
 ## Environments
 
-An [Environment](/environments) built for Daytona is a **snapshot** —
+An [Environment](/environments) built for Daytona is an **image** —
 built from the approved Datalayer base, the resolved lock, your files and
 `postInstall` commands, and an explicit `tini -- sleep infinity` entrypoint
 (Daytona's own default, otherwise, is a bare `sleep infinity`, with no init
 to reap orphans). The base already carries `uv`, the doctor and the sandbox
 contract's user and locale, so none of that is reinstalled — only the lock is
-genuinely per-build. The snapshot's own `id` is the artifact; a build also
+genuinely per-build. The image's own `id` is the artifact; a build also
 names it, for operability, but a launch never uses the name.
 
 How the lock is installed depends on where the environment came from:
 
 | Source | Installed with |
 |---|---|
-| A package list, a `requirements.txt`, a `pyproject.toml` and its `uv.lock` | `uv pip sync --require-hashes`: the snapshot holds exactly the lock |
+| A package list, a `requirements.txt`, a `pyproject.toml` and its `uv.lock` | `uv pip sync --require-hashes`: the image holds exactly the lock |
 | A conda `environment.yml` | `micromamba install` of the explicit lock into the base's own interpreter, then the pip layer the solve recorded |
-| A Dockerfile | Daytona's `Image.from_dockerfile`, its approved `FROM` pinned to the resolved digest, then `uv pip install --require-hashes` of the lock — `install`, not `sync`, so what the Dockerfile installed stays |
+| A Dockerfile | The Dockerfile's own instructions, its approved `FROM` pinned to the resolved digest, then `uv pip install --require-hashes` of the lock — `install`, not `sync`, so what the Dockerfile installed stays |
 
-**Deleted by id, and never stranded.** Retention deletes a snapshot nothing
-keeps any more, by its `id` — a name is reused once its snapshot is gone —
-and a snapshot already gone counts as deleted. A build that fails *after*
-Daytona built its snapshot, at the core tier or at the record, deletes that
-snapshot before it reports the failure, so nothing is left in your account
-that no version names.
+**Deleted by id, and never stranded.** Retention deletes an image nothing
+keeps any more, by its `id`, and an image already gone counts as deleted. A
+build that fails *after* Daytona made its image, at the core tier or at the
+record, deletes that image before it reports the failure, so nothing is left in
+your account that no version names.
 
 `make env-build-daytona`, in the `environments` folder of the
 [examples repository](https://github.com/datalayer/examples), builds a
 version for Daytona from the command line.
 
 **Bring your own account:** a build runs with the environment owner's own
-Daytona organization, not this package's ambient credentials — either
-`DAYTONA_API_KEY`, or `DAYTONA_JWT_TOKEN` together with
-`DAYTONA_ORGANIZATION_ID`, the same two forms `Sandbox.create` itself
-accepts (above). The snapshot exists only in that organization.
+Daytona project, not this package's ambient credentials — either
+`DAYTONA_API_KEY`, or `DAYTONA_JWT_TOKEN` together with `DAYTONA_PROJECT_ID`,
+the same two forms `Sandbox.create` itself accepts (above). The image exists
+only in that project.
 
-**Resources and region are part of the snapshot,** the one thing Daytona's
-own artifact carries that the other three variants' don't: the size class
-(`small`, `medium`, `large`) sets the CPU, memory and disk a build asks
-for, and the `target` a build's snapshot lands in is the one a launch
-starts from — a version that changes size class or region rebuilds a
-second, distinct artifact rather than resizing the first.
+A base in a private registry needs a credential, which Daytona keeps one of per
+registry host and project. The build sets it, and removes it when it is over.
+Two programs that build in the same project from the same host can therefore
+take away each other's: give each its own project, or build one after the other.
 
-**A GPU is part of the snapshot too.** A GPU class (`gpu-small`,
-`gpu-large`) on the CUDA base bakes the spec's `accelerator` into it: its
-`type`, one of Daytona's GPUs, and its `count`. CPU and memory come from
-`resources.hints`, or Daytona's own size for that GPU, and the disk holds the
-CUDA base. Every sandbox of a GPU snapshot is ephemeral, as Daytona requires:
-`DaytonaSandbox` reads the snapshot's `gpu` and asks for it. The build's
-smoke test adds check 11 to the core tier: the GPUs asked for are visible,
-CUDA is the base's, and the host's driver is new enough for it. GPU compute
-is billed by Daytona to the owner's organization, which needs GPU credits.
+**Resources are not part of the image.** Daytona takes the CPU, the memory and
+the GPU when a sandbox is created. The build's smoke test asks for those of the
+spec, and so must whoever launches the version: pass `cpu=`, `memory=` and
+`gpu=` with the `image=` the version's launch arguments name. A version built in
+a `region` has to be launched in that region.
+
+**A GPU is asked for at launch too.** An environment of a GPU class
+(`gpu-small`, `gpu-large`) on the CUDA base builds for Daytona with an
+`accelerator` whose `type` is `H100`, `RTX-PRO-6000` or `T4`. The build's smoke
+test runs on that GPU and adds check 11 to the core tier: the GPUs asked for are
+visible, CUDA is the base's, and the host's driver is new enough for it. GPU
+compute is billed by Daytona to the owner's account, which needs GPU credits.
 
 Of the four variants, Daytona is the one whose build-time doctor check and
 live launch agree in full: the doctor is *not* run at build time (a
 build-time `RUN` step's PID 1 is Daytona's own build agent, not the
-snapshot's — the `init` check would fail there for a reason that says
+image's — the `init` check would fail there for a reason that says
 nothing about the finished artifact), but a real launched sandbox passes
 every check of the core tier, identity included.

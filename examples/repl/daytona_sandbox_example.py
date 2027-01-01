@@ -8,7 +8,7 @@ Run with:
 
 Auth:
 - create an API key at https://app.daytona.io and export DAYTONA_API_KEY, or
-- export DAYTONA_JWT_TOKEN together with DAYTONA_ORGANIZATION_ID.
+- export DAYTONA_JWT_TOKEN together with DAYTONA_PROJECT_ID.
 
 The prompt behaves as a REPL should: definitions persist between lines, and a
 line that is an expression answers with its value.
@@ -23,7 +23,7 @@ from code_sandboxes import Sandbox, provider_ingress_execution, run_repl
 def _has_daytona_auth() -> bool:
     if os.environ.get("DAYTONA_API_KEY"):
         return True
-    return bool(os.environ.get("DAYTONA_JWT_TOKEN") and os.environ.get("DAYTONA_ORGANIZATION_ID"))
+    return bool(os.environ.get("DAYTONA_JWT_TOKEN") and os.environ.get("DAYTONA_PROJECT_ID"))
 
 
 def _parse_args() -> argparse.Namespace:
@@ -32,7 +32,7 @@ def _parse_args() -> argparse.Namespace:
         "--gpu",
         default=os.environ.get("DAYTONA_GPU"),
         help=(
-            "Optional GPU (for example: H100, H200, RTX-4090). Several, "
+            "Optional GPU (for example: H100, RTX-PRO-6000, T4). Several, "
             "comma-separated, are an ordered list of preferences Daytona "
             "falls back along."
         ),
@@ -42,15 +42,15 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         default=bool(os.environ.get("DAYTONA_SPOT")),
         help=(
-            "Run on preemptible GPU capacity: far cheaper and outside the GPU "
-            "quota, and reclaimed without warning. Needs --gpu."
+            "Run on preemptible capacity: cheaper, and reclaimed without "
+            "warning. Not with --gpu: Daytona has GPUs on demand only."
         ),
     )
     parser.add_argument(
         "--keep",
         action="store_true",
         help=(
-            "Leave the sandbox in the organization when the REPL closes, "
+            "Leave the sandbox in the project when the REPL closes, "
             "stopped rather than deleted, so it can be started again."
         ),
     )
@@ -151,18 +151,15 @@ def main() -> None:
     args = _parse_args()
     if not _has_daytona_auth():
         print("Daytona auth not found.")
-        print("Set DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_ORGANIZATION_ID.")
+        print("Set DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_PROJECT_ID.")
         print("Create a key at https://app.daytona.io.")
         raise SystemExit(1)
 
-    if args.gpu:
-        capacity = "spot (preemptible)" if args.spot else "on-demand"
-        print(f"Launching daytona sandbox REPL with GPU: {args.gpu} on {capacity}")
-    elif args.spot:
-        print("--spot needs --gpu: preemptible capacity is GPU capacity.")
+    if args.gpu and args.spot:
+        print("--spot is for a sandbox without a GPU: Daytona has GPUs on demand only.")
         raise SystemExit(1)
-    else:
-        print("Launching daytona sandbox REPL without GPU.")
+    capacity = "spot (preemptible)" if args.spot else "on-demand"
+    print(f"Launching daytona sandbox REPL with GPU: {args.gpu or 'none'} on {capacity} capacity")
 
     try:
         with (

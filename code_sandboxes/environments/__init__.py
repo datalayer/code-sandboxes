@@ -8,7 +8,7 @@ An **Environment** is the stable object a person names. An **Environment
 Version** is immutable once it leaves draft: its spec, the lock resolved from
 it, and its build outcome. An **Environment Artifact** is the build output of
 one version on one variant — an OCI digest for Datalayer, a build id for E2B,
-a snapshot id for Daytona, an image id for Modal.
+an image id for Daytona and for Modal.
 
 This package holds what every party to that life shares, and nothing
 provider-specific:

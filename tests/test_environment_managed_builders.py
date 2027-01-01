@@ -208,8 +208,7 @@ class TestWhatIsSaidBeforeAnythingIsQueued:
             assert report.supported is True, f"{variant}: {messages(report)}"
 
     def test_a_moving_tag_is_refused_by_daytona(self) -> None:
-        """Daytona refuses `latest`, `lts` and `stable` as a snapshot's source
-        image: each moves, and a snapshot is built once."""
+        """`latest`, `lts` and `stable` each move, and an image is built once."""
         for tag in ("latest", "LTS", "stable"):
             report = get_builder("daytona").validate(
                 environment(base={"ref": "datalayer/python-cpu", "channel": tag})

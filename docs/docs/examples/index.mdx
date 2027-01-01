@@ -44,7 +44,7 @@ The variants that can take a GPU have a second target for it:
 ```bash
 make modal-gpu            # MODAL_GPU, default T4
 make daytona-gpu          # DAYTONA_GPU, default H100
-make daytona-gpu-spot     # the same on preemptible capacity
+make daytona ARGS=--spot  # no GPU, on preemptible capacity
 make coreweave-gpu        # COREWEAVE_GPU, default H100
 make kaggle-gpu           # KAGGLE_GPU, default T4
 ```

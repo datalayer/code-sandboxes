@@ -195,8 +195,8 @@ _RUN_SPOT_OPTION = typer.Option(
     False,
     "--spot",
     help=(
-        "Run on preemptible GPU capacity (daytona): far cheaper and outside "
-        "the GPU quota, and reclaimed without warning. Needs --gpu."
+        "Run on preemptible capacity (daytona): cheaper, and reclaimed without "
+        "warning. Not with --gpu, which daytona has on demand only."
     ),
 )
 _RUN_GPU_OPTION = typer.Option(
@@ -205,7 +205,7 @@ _RUN_GPU_OPTION = typer.Option(
     help=(
         "GPU flavor / accelerator for supported variants "
         "(modal/datalayer examples: T4, A10G, A100, H100; "
-        "daytona examples: H100, H200, RTX-4090; "
+        "daytona examples: H100, RTX-PRO-6000, T4; "
         "kaggle examples: NvidiaTeslaT4, NvidiaTeslaP100, or aliases T4/P100)."
     ),
 )

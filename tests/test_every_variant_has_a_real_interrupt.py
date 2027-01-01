@@ -16,7 +16,7 @@ success from the outside:
 * `docker`, `monty` and `google_colab`/`kaggle` had no `_do_interrupt`, so
   the base default ran — set a flag, return `True`, stop nothing. `True`
   means "the interrupt was delivered", and nothing had been.
-* `cloudflare`, `coreweave`, `daytona`, `e2b` and `modal` answered honestly
+* `cloudflare`, `coreweave`, `e2b` and `modal` answered honestly
   (`False`, this provider takes no interrupt) but never marked their
   execution window, so `interrupt()` returned at gate one and their answer
   was never reached — and `is_executing` was always False, which every
@@ -239,8 +239,8 @@ class TestTheJupyterBackedVariants:
 class TestThePorvidersThatCannotBeInterrupted:
     """Answering `False` is the point: it is a different sentence from `True`.
 
-    These five are not oversights. Cloudflare's bridge, CoreWeave's session
-    process, Daytona's and E2B's interpreters and Modal take no interrupt,
+    These are not oversights. Cloudflare's bridge, CoreWeave's session
+    process, E2B's interpreter and Modal take no interrupt,
     and a timeout is the only stop. What matters is that they say so
     themselves rather than inheriting a default that claims otherwise — and
     that, since they now mark their execution window, the caller reaches that
@@ -253,7 +253,6 @@ class TestThePorvidersThatCannotBeInterrupted:
             ("agentcore", "AgentCoreSandbox"),
             ("cloudflare", "CloudflareSandbox"),
             ("coreweave", "CoreWeaveSandbox"),
-            ("daytona", "DaytonaSandbox"),
             ("e2b", "E2BSandbox"),
             ("modal", "ModalSandbox"),
             ("monty", "MontySandbox"),

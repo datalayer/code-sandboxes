@@ -255,61 +255,26 @@ class _DaytonaHarness(_Harness):
     native_volumes = True
     bucket_code = DELIVERY_UNSUPPORTED
 
-    def install(self, monkeypatch):  # noqa: C901 - one fake SDK, in one place
-        harness = self
+    def install(self, monkeypatch):
+        pytest.importorskip("daytona.v2")
+        from .fake_daytona import fake_daytona
 
-        class Interpreter:
-            def __init__(self):
-                self.kernel = _Kernel()
+        self.client = fake_daytona(monkeypatch).v2
+        create = self.client.create
 
-            def create_context(self, cwd=None):
-                return SimpleNamespace(id="ctx", cwd=cwd)
+        def mounting(image=None, /, **options):
+            for mount in options.get("volumes") or []:
+                self.volumes.mount(mount.mount_path, mount.volume_id)
+            self.creation_envs.append(dict(options.get("env") or {}))
+            return create(image, **options)
 
-            def run_code(self, code, *, context=None, on_stdout=None, on_stderr=None, **_):
-                del context
-                reply = self.kernel.run(code)
-                if on_stdout and reply.stdout:
-                    on_stdout(SimpleNamespace(output=reply.stdout))
-                if on_stderr and reply.stderr:
-                    on_stderr(SimpleNamespace(output=reply.stderr))
-                return SimpleNamespace(stdout=reply.stdout, stderr=reply.stderr, error=reply.error)
-
-        class ProviderSandbox:
-            def __init__(self, params):
-                self.id = "sbx-daytona"
-                self.params = params
-                self.code_interpreter = Interpreter()
-                self.deleted = False
-                for mount in getattr(params, "volumes", None) or []:
-                    harness.volumes.mount(mount.mount_path, mount.volume_id)
-                harness.creation_envs.append(dict(getattr(params, "env_vars", None) or {}))
-
-            def delete(self):
-                self.deleted = True
-
-            def stop(self):
-                return None
-
-        class Daytona:
-            def __init__(self, config=None):
-                del config
-
-            def create(self, params):
-                return ProviderSandbox(params)
-
-        module = types.ModuleType("daytona")
-        module.Daytona = Daytona
-        module.DaytonaConfig = lambda **values: SimpleNamespace(**values)
-        module.CreateSandboxFromSnapshotParams = lambda **values: SimpleNamespace(**values)
-        module.CreateSandboxFromImageParams = lambda **values: SimpleNamespace(**values)
-        module.VolumeMount = lambda **values: SimpleNamespace(subpath=None, **values)
-        monkeypatch.setitem(sys.modules, "daytona", module)
+        monkeypatch.setattr(self.client, "create", mounting)
 
     def make_sandbox(self, **kwargs):
         return DaytonaSandbox(config=SandboxConfig(timeout=10.0), **kwargs)
 
     def mounts(self):
-        volumes = getattr(self.sandbox._sandbox.params, "volumes", None) or []
+        volumes = self.client.created.kwargs.get("volumes") or []
         return [(mount.mount_path, mount.volume_id) for mount in volumes]
 
 

@@ -294,17 +294,6 @@ class TestCreateOptionsReachTheSandbox:
         # resource shaping reads.
         assert kwargs["config"].gpu == "H100"
 
-    def test_the_spot_environment_differs_from_the_plain_gpu_one(self):
-        """`daytona-gpu-spot` differs from `daytona-gpu` by a Daytona argument.
-
-        Nothing the config carries says preemptible, so a manager that only
-        set the config would make the two names mean the same machine.
-        """
-        manager = DaytonaSandboxManager()
-        kwargs = {"environment": "daytona-gpu-spot"}
-        environment = manager._configure(kwargs)
-        assert (environment.metadata or {}).get("spot") is True
-
     def test_an_environment_the_provider_does_not_ship_is_refused(self):
         """Rather than handing back a default sandbox and saying `running`."""
         manager = DaytonaSandboxManager()

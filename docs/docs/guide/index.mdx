@@ -71,7 +71,7 @@ That is the other half of the comparison, and it is the table below.
 | [`cloudflare`](/providers/cloudflare) | a container on the edge, through a bridge Worker | none — a process per snippet | no | not exposed here | create, get, delete |
 | [`coreweave`](/providers/coreweave) | a container on CoreWeave | a session process, falling back to none | no | `gpu=` | create, list, get, delete |
 | [`datalayer`](/providers/datalayer) | a Datalayer runtime | a kernel | yes | `gpu=`, which picks a GPU environment | create, list, get, update, delete |
-| [`daytona`](/providers/daytona) | a Daytona sandbox | the code interpreter, one namespace per context | no | `gpu=`, spot capacity | create, list, get, update, delete |
+| [`daytona`](/providers/daytona) | a Daytona sandbox | the code interpreter, one namespace per context | yes | `gpu=`; spot capacity without one | create, list, get, update, delete |
 | [`e2b`](/providers/e2b) | a Firecracker microVM | a Jupyter kernel per context | yes | not exposed here | create, list, get, delete |
 | [`modal`](/providers/modal) | a Modal container | a session process, falling back to none | no | `gpu=` | create, list, get, update, delete |
 
@@ -114,12 +114,12 @@ neither — or refuses it, and its page says which.
 
 ```python
 # Daytona, directly
-from daytona import CreateSandboxFromSnapshotParams, Daytona
+from daytona import Daytona
 
 client = Daytona()
-sandbox = client.create(CreateSandboxFromSnapshotParams(labels={"app": "mine"}))
-reply = sandbox.code_interpreter.run_code("print('hello')")
-print(reply.result)
+sandbox = client.v2.create(labels={"app": "mine"})
+reply = sandbox.interpreter.run("print('hello')")
+print(reply.logs.stdout)
 sandbox.delete()
 
 # Through Code Sandboxes
@@ -130,19 +130,17 @@ with Sandbox.create(variant="daytona") as sandbox:
     print(result.stdout)
 ```
 
-Both go through Daytona's CODE INTERPRETER rather than `process.code_run`, so
-the namespace survives between calls either way. Credentials are Daytona's own
-— `DAYTONA_API_KEY`, or `DAYTONA_JWT_TOKEN` with `DAYTONA_ORGANIZATION_ID` —
-and `DAYTONA_API_URL` and `DAYTONA_TARGET` still choose the API and the region.
+Both go through Daytona's INTERPRETER rather than `sandbox.process`, so the
+namespace survives between calls either way. Credentials are Daytona's own:
+`DAYTONA_API_KEY`, or `DAYTONA_JWT_TOKEN` with `DAYTONA_PROJECT_ID`. The region
+is `region=`.
 
-Two things the variant adds beyond the shared interface. The value of a
-trailing expression is reported: Daytona's interpreter answers with what the
-code PRINTED and drops the value of a last expression, so `1 + 1` returns
-nothing there and `"2"` here. And a GPU is asked for by argument rather than by
-assembling an image — `gpu="H100"`, or `gpu="H100,H200"` for the fallback
-order Daytona walks when the first is unavailable, with `spot=True` for
-preemptible capacity and `preempted_at()` to find out whether it was
-reclaimed. See [Daytona](/providers/daytona).
+What the variant adds beyond the shared interface: a run's output reaches
+`on_stdout` while it lasts, every sandbox is created with an idle timeout and a
+lifetime so that none is left behind, and a GPU is asked for by argument rather
+than by making an image — `gpu="H100"`, or `gpu="H100,RTX-PRO-6000"` for the
+fallback order Daytona walks when the first is unavailable. See
+[Daytona](/providers/daytona).
 
 ## Coming from E2B
 
@@ -201,9 +199,9 @@ Credentials are Modal's own — `modal token new`, or `MODAL_TOKEN_ID` with
 | LLM-generated snippets that must not touch the host | `monty` |
 | Notebook-shaped work with a kernel, locally | `jupyter-server`, `docker` |
 | An agent session that keeps its variables, in a cloud | `e2b`, `daytona`, `datalayer` |
-| Figures and HTML back from the code | `e2b`, `datalayer`, `jupyter-server` |
+| Figures and HTML back from the code | `e2b`, `daytona`, `datalayer`, `jupyter-server` |
 | ML training on a GPU | `coreweave`, `modal`, `daytona`, `datalayer` |
-| The cheapest GPU capacity, preemption accepted | `daytona` with `spot=True` |
+| Cheaper capacity without a GPU, preemption accepted | `daytona` with `spot=True` |
 | Short snippets close to the user, no state to keep | `cloudflare` |
 | Production runtimes with snapshots and quotas | `datalayer` |
 

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 from code_sandboxes import JupyterServerOptions
 from code_sandboxes.jupyter_ingress import preparation_command
-from code_sandboxes.sandboxes.daytona import DaytonaSandbox
 from code_sandboxes.sandboxes.e2b import E2BSandbox
 from code_sandboxes.sandboxes.modal import ModalSandbox
 
@@ -34,28 +33,6 @@ def test_preparation_checks_before_installing_and_waits_for_readiness():
     assert "|| python -m pip install" in command
     assert "--ServerApp.port=9999" in command
     assert "socket.create_connection(('127.0.0.1', 9999)" in command
-
-
-def test_daytona_uses_preview_ingress_and_caches_preparation():
-    calls = []
-    remote = SimpleNamespace(
-        process=SimpleNamespace(exec=lambda command, timeout: calls.append(command) or _Result()),
-        get_preview_link=lambda port: SimpleNamespace(
-            url=f"https://daytona.example/{port}", token="preview-secret"
-        ),
-    )
-    sandbox = DaytonaSandbox()
-    sandbox._sandbox = remote
-    sandbox._started = True
-
-    endpoint = sandbox.prepare_jupyter_server(JupyterServerOptions(token="jupyter-secret"))
-    again = sandbox.prepare_jupyter_server()
-
-    assert endpoint is again
-    assert len(calls) == 1
-    assert endpoint.websocket_url == "wss://daytona.example/8888"
-    assert endpoint.headers == {"X-Daytona-Preview-Token": "preview-secret"}
-    assert endpoint.query == {"token": "jupyter-secret"}
 
 
 def test_e2b_uses_traffic_access_token():

@@ -24,14 +24,14 @@ from code_sandboxes.environments.accounts import (
     provider_account,
 )
 
-OWNER = {"DAYTONA_API_KEY": "dtn_owner_key", "DAYTONA_ORGANIZATION_ID": "org-42"}
-STRANGER = {"DAYTONA_API_KEY": "dtn_other_key", "DAYTONA_ORGANIZATION_ID": "org-99"}
+OWNER = {"DAYTONA_API_KEY": "dtn_owner_key", "DAYTONA_PROJECT_ID": "prj-42"}
+STRANGER = {"DAYTONA_API_KEY": "dtn_other_key", "DAYTONA_PROJECT_ID": "prj-99"}
 
 
 class TestWhatNamesAnAccount:
-    def test_the_organization_names_a_daytona_account_and_the_key_stands_behind_it(self) -> None:
+    def test_the_project_names_a_daytona_account_and_the_key_stands_behind_it(self) -> None:
         found = account_fingerprints("daytona", OWNER)
-        assert found[0] == "daytona:org-42"
+        assert found[0] == "daytona:prj-42"
         assert found[1].startswith("daytona:cred-")
         # The digest is not the key: nothing here can be turned back into it.
         assert "dtn_owner_key" not in " ".join(found)
@@ -69,7 +69,7 @@ class TestWhatNamesAnAccount:
         assert account_fingerprints("datalayer", {"DATALAYER_API_KEY": "x"}) == ()
 
     def test_the_one_an_artifact_records_is_the_strongest_name(self) -> None:
-        assert provider_account("daytona", OWNER) == "daytona:org-42"
+        assert provider_account("daytona", OWNER) == "daytona:prj-42"
         assert provider_account("e2b", {"E2B_API_KEY": "k"}).startswith("e2b:cred-")
         assert provider_account("e2b", {}) == ""
 
@@ -87,7 +87,7 @@ class TestWhoMayLaunchIt:
         """The point of keeping several names: a key is rotated, an
         organization is not."""
         recorded = provider_account("daytona", OWNER)
-        rotated = {"DAYTONA_API_KEY": "dtn_rotated", "DAYTONA_ORGANIZATION_ID": "org-42"}
+        rotated = {"DAYTONA_API_KEY": "dtn_rotated", "DAYTONA_PROJECT_ID": "prj-42"}
         assert fingerprint_matches(recorded, rotated) is True
 
     def test_an_artifact_recorded_by_its_key_still_matches_once_the_organization_is_named(
@@ -118,8 +118,8 @@ class TestWhoMayLaunchIt:
         """Runtimes works the caller's names out once and compares many
         artifacts against them."""
         held = account_fingerprints("daytona", OWNER)
-        assert fingerprint_matches("daytona:org-42", held) is True
-        assert fingerprint_matches("daytona:org-99", held) is False
+        assert fingerprint_matches("daytona:prj-42", held) is True
+        assert fingerprint_matches("daytona:prj-99", held) is False
 
 
 @pytest.mark.parametrize("variant", ["e2b", "daytona", "modal"])
