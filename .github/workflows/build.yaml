@@ -25,7 +25,7 @@ jobs:
       install-extras: test,typing,datalayer,daytona
       extra-packages: dbus-python keyring secretstorage
       run-tests: true
-      # Spread over the processors of the runner; the slowest tests are named.
-      test-command: pytest tests/ -n auto --dist worksteal --durations=25 --cov=code_sandboxes --cov-report term-missing
+      # The slowest tests are named, so that one that waits is seen.
+      test-command: pytest tests/ --durations=25 --cov=code_sandboxes --cov-report term-missing
       run-mypy: true
       mypy-target: code_sandboxes
