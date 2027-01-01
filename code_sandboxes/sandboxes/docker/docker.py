@@ -127,7 +127,15 @@ class DockerSandbox(Sandbox):
     def start(self) -> None:
         if self._started:
             return
+        try:
+            self._start()
+        except BaseException:
+            # The container starts well before the kernel answers, and
+            # `stop()` has nothing to do on a sandbox that did not start.
+            self._release()
+            raise
 
+    def _start(self) -> None:
         self._ensure_docker()
         try:
             from jupyter_kernel_client import JupyterKernelClient
@@ -220,6 +228,13 @@ class DockerSandbox(Sandbox):
         if not self._started:
             return
 
+        self._release()
+        self._started = False
+        if self._info:
+            self._info.status = SandboxStatus.STOPPED
+
+    def _release(self) -> None:
+        """Let go of what a start took: the client, the container, the work directory."""
         if self._client is not None:
             try:
                 self._client.stop()
@@ -242,10 +257,6 @@ class DockerSandbox(Sandbox):
             except Exception:
                 pass
             self._workdir_tmp = None
-
-        self._started = False
-        if self._info:
-            self._info.status = SandboxStatus.STOPPED
 
     @marks_execution
     def run_code(
