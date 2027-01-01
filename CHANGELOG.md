@@ -8,6 +8,10 @@
 
 ## Unreleased
 
+- **A start that fails leaves nothing running**, on the `docker` and
+  `jupyter-server` variants. The container, the local server or the kernel it had
+  started stayed up, and `stop()` does nothing for a sandbox that did not start.
+
 ## 1.14.0
 
 - **The `daytona` variant runs on Daytona's v2 API**, and on nothing else. It

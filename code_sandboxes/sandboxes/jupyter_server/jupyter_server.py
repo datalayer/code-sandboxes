@@ -436,7 +436,15 @@ class JupyterServerSandbox(Sandbox):
     def start(self) -> None:
         if self._started:
             return
+        try:
+            self._start()
+        except BaseException:
+            # The server starts well before the kernel answers, and
+            # `stop()` has nothing to do on a sandbox that did not start.
+            self._release()
+            raise
 
+    def _start(self) -> None:
         try:
             from jupyter_kernel_client import JupyterKernelClient
         except ImportError as exc:
@@ -537,10 +545,17 @@ class JupyterServerSandbox(Sandbox):
         """Keep tool calling on the client side for Jupyter sandboxes."""
         return
 
-    def stop(self) -> None:  # noqa: C901
+    def stop(self) -> None:
         if not self._started:
             return
 
+        self._release()
+        self._started = False
+        if self._info:
+            self._info.status = SandboxStatus.STOPPED
+
+    def _release(self) -> None:  # noqa: C901
+        """Let go of what a start took: the kernel, the server, the work directory."""
         if self._client is not None:
             with contextlib.suppress(Exception):
                 self._client.stop()
@@ -587,10 +602,6 @@ class JupyterServerSandbox(Sandbox):
             if self._workdir == self._workdir_tmp:
                 self._workdir = None
             self._workdir_tmp = None
-
-        self._started = False
-        if self._info:
-            self._info.status = SandboxStatus.STOPPED
 
     def _do_interrupt(self) -> bool:
         """Interrupt the Jupyter kernel via the REST API."""
