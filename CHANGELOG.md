@@ -8,9 +8,10 @@
 
 ## Unreleased
 
-- **A start that fails leaves nothing running**, on the `docker` and
-  `jupyter-server` variants. The container, the local server or the kernel it had
-  started stayed up, and `stop()` does nothing for a sandbox that did not start.
+- **A start that fails leaves nothing running**, on the `docker`,
+  `jupyter-server`, `datalayer` and `coreweave` variants. The container, the
+  local server, the runtime or the kernel it had started stayed up, and `stop()`
+  does nothing for a sandbox that did not start.
 
 ## 1.14.0
 

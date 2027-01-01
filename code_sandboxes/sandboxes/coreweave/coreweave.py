@@ -241,7 +241,15 @@ class CoreWeaveSandbox(Sandbox):
     def start(self) -> None:
         if self._started:
             return
+        try:
+            self._start()
+        except BaseException:
+            # The container is asked for well before it is there to use, and
+            # `stop()` has nothing to do on a sandbox that did not start.
+            self._release()
+            raise
 
+    def _start(self) -> None:
         cwsandbox = _import_cwsandbox()
         self._apply_credentials()
         self._sandbox = cwsandbox.Sandbox.run(**self._run_params(cwsandbox))
@@ -506,6 +514,13 @@ class CoreWeaveSandbox(Sandbox):
     def stop(self) -> None:
         if not self._started:
             return
+        self._release()
+        self._started = False
+        if self._info:
+            self._info.status = SandboxStatus.STOPPED
+
+    def _release(self) -> None:
+        """Let go of what a start took: the session process and the container."""
         if self._driver is not None:
             with contextlib.suppress(Exception):
                 self._driver.stdin.close()
@@ -517,9 +532,6 @@ class CoreWeaveSandbox(Sandbox):
             except Exception:
                 logger.debug("Ignoring error while stopping the CoreWeave sandbox", exc_info=True)
             self._sandbox = None
-        self._started = False
-        if self._info:
-            self._info.status = SandboxStatus.STOPPED
 
     @marks_execution
     def run_code(
