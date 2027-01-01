@@ -339,6 +339,46 @@ def test_a_daytona_image_that_failed_is_not_an_artifact(daytona_project):
 
     with pytest.raises(SandboxConfigurationError, match="checksum did not match"):
         build_artifact(_build("daytona"))
+    # Nor is it left in the project, where it would hold its name.
+    assert daytona_project.v2.images.images == {}
+    assert daytona_project.closed == 1
+
+
+def test_a_daytona_image_that_outlasts_its_time_is_deleted(daytona_project):
+    images = daytona_project.v2.images
+    images.errors = {"get": TimeoutError("still building")}
+
+    with pytest.raises(TimeoutError, match="still building"):
+        build_artifact(_build("daytona"))
+    assert images.images == {}
+
+
+def test_a_daytona_image_that_was_there_already_is_neither_waited_for_nor_deleted(
+    daytona_project, monkeypatch
+):
+    images = daytona_project.v2.images
+    submit = images.build
+
+    def answered_with_the_one_there(builder, /, **options):
+        return images.get(submit(builder, **options).id, wait="ready")
+
+    monkeypatch.setattr(images, "build", answered_with_the_one_there)
+    assert build_artifact(_build("daytona")).reference == "python-science-env-contents"
+    assert [call.name for call in images._calls] == ["build", "get"]
+    assert len(images.images) == 1
+
+
+def test_a_daytona_image_that_cannot_be_deleted_does_not_hide_why_it_failed(
+    daytona_project, caplog
+):
+    images = daytona_project.v2.images
+    images.outcome = {"status": "failed", "error": "checksum did not match"}
+    images.errors = {"delete": RuntimeError("forbidden")}
+
+    with pytest.raises(SandboxConfigurationError, match="checksum did not match"):
+        build_artifact(_build("daytona"))
+    assert "img_1: forbidden" in caplog.text
+    assert daytona_project.closed == 1
 
 
 # --- Reading it back from inside a sandbox ----------------------------------------------

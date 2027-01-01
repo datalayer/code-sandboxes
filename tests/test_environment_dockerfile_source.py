@@ -2,9 +2,6 @@
 #
 # BSD 3-Clause License
 
-# The SDK is asked for before what imports it.
-# ruff: noqa: E402
-
 """A `dockerfile` source, from validate to both builders (PLAN_ENV.md E3-03).
 
 The author's Dockerfile names its base in `FROM`; that base, named by its
@@ -17,8 +14,6 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("daytona.v2")
-
 from code_sandboxes.environments.bases import ApprovedBase
 from code_sandboxes.environments.contract import (
     dockerfile_base,
@@ -29,11 +24,8 @@ from code_sandboxes.environments.errors import EnvironmentsError
 from code_sandboxes.environments.resolve import COVERAGE_PREFIX, resolve_environment
 from code_sandboxes.environments.spec import validate_environment
 
-from . import fake_daytona as fakes
 from .test_environment_datalayer_builder import a_builder as a_datalayer_builder
 from .test_environment_datalayer_builder import a_request as a_datalayer_request
-from .test_environment_daytona_builder import a_builder as a_daytona_builder
-from .test_environment_daytona_builder import a_request as a_daytona_request
 from .test_environment_resolve import A_LOCK, BASES, RecordedRunner, a_spec
 
 PINNED = "registry.example/environments/base/python-cpu@sha256:" + "aa" * 32
@@ -205,19 +197,32 @@ class TestTheDatalayerBuilder:
 
 
 class TestTheDaytonaBuilder:
+    """What needs the Daytona SDK, which the rest of this module does without."""
+
+    @pytest.fixture
+    def a_daytona_request(self):
+        pytest.importorskip("daytona.v2")
+        from .test_environment_daytona_builder import a_request
+
+        return a_request
+
     @pytest.fixture
     def dockerfile(self, monkeypatch):
         """The Dockerfile Daytona is sent for a request."""
-        project = fakes.fake_daytona(monkeypatch)
+        pytest.importorskip("daytona.v2")
+        from .fake_daytona import fake_daytona
+        from .test_environment_daytona_builder import a_builder
+
+        project = fake_daytona(monkeypatch)
 
         def of(request):
-            a_daytona_builder().build(request)
+            a_builder().build(request)
             return project.v2.images.dockerfiles[-1]
 
         return of
 
     def test_the_authors_dockerfile_on_the_resolved_base_with_the_lock_over_it(
-        self, dockerfile
+        self, dockerfile, a_daytona_request
     ) -> None:
         request = a_daytona_request(
             spec={"build": {"source": "dockerfile", "dockerfile": {"content": AUTHORED}}}
@@ -227,7 +232,9 @@ class TestTheDaytonaBuilder:
         assert "RUN uv pip install --system --require-hashes" in text
         assert "uv pip sync" not in text
 
-    def test_a_packages_source_still_starts_from_the_base_and_syncs(self, dockerfile) -> None:
+    def test_a_packages_source_still_starts_from_the_base_and_syncs(
+        self, dockerfile, a_daytona_request
+    ) -> None:
         request = a_daytona_request()
         text = dockerfile(request)
         assert text.startswith(f"FROM {request.resolved_base}\n")

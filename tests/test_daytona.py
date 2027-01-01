@@ -304,6 +304,61 @@ def test_a_callback_that_raises_is_an_execution_failure(start):
     assert "the reader went away" in result.execution_error
 
 
+def _runs_until_interrupted(sandbox):
+    """Code that only an interrupt ends, in the fake as in Daytona; and its signals."""
+    processes = sandbox._sandbox.process
+    processes.frames = [("stdout", "early\n")]
+    sandbox.run_code("kept = 1")
+    sandbox._sandbox.interpreter.shells[None].user_ns["sent"] = processes.signalled
+    return "if sent.wait(5): raise KeyboardInterrupt", processes
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
+def test_a_callback_that_raises_ends_the_run(start, monkeypatch, raised):
+    """Nobody takes its answer any more, so it is over before the caller goes on."""
+    monkeypatch.setattr(implementation, "LIVE_AFTER", 0.01)
+    sandbox = start()
+    code, processes = _runs_until_interrupted(sandbox)
+
+    def refuse(_):
+        raise raised("the reader went away")
+
+    if raised is RuntimeError:
+        result = sandbox.run_code(code, on_stdout=refuse)
+        assert not result.execution_ok
+        assert "the reader went away" in result.execution_error
+    else:
+        with pytest.raises(KeyboardInterrupt, match="the reader went away"):
+            sandbox.run_code(code, on_stdout=refuse)
+
+    assert [signal for _, signal in processes.killed] == ["INT"]
+    assert processes.running == {}
+    assert sandbox.get_variable("kept") == 1
+
+
+def test_a_run_that_ignores_its_interrupt_is_not_waited_for_without_end(start, monkeypatch, caplog):
+    monkeypatch.setattr(implementation, "LIVE_AFTER", 0.01)
+    monkeypatch.setattr(implementation, "INTERRUPT_TIMEOUT", 0.05)
+    sandbox = start()
+    processes = sandbox._sandbox.process
+    processes.frames = [("stdout", "early\n")]
+    released = threading.Event()
+    sandbox.run_code("1")
+    sandbox._sandbox.interpreter.shells[None].user_ns["released"] = released
+
+    def refuse(_):
+        raise RuntimeError("the reader went away")
+
+    result = sandbox.run_code("released.wait(5)", on_stdout=refuse)
+    still_running = bool(processes.running)
+    released.set()
+    fakes.wait_until(lambda: not processes.running)
+
+    assert still_running
+    assert "the reader went away" in result.execution_error
+    assert "may still be running" in caplog.text
+
+
 def test_lines_holds_a_partial_line_until_the_rest_arrives():
     lines = _Lines()
 
@@ -399,6 +454,69 @@ def test_an_interrupt_signals_the_code_that_is_running(start):
 
     assert [signal for _, signal in processes.killed] == ["INT"]
     assert answers[0].interrupted
+
+
+def _interrupted_during(sandbox, reply, **options):
+    """Run something `reply` is the answer to, with an interrupt on its way meanwhile."""
+    interpreter = sandbox._sandbox.interpreter
+    delivered = []
+
+    def run(code, /, **_):
+        process = sandbox._sandbox.process._begin(code)
+        delivered.append(sandbox.interrupt())
+        sandbox._sandbox.process._end(process)
+        return reply(process)
+
+    interpreter.run = run
+    return sandbox.run_code("work()", **options), delivered
+
+
+def test_a_run_that_times_out_after_its_interrupt_timed_out(start):
+    """It caught the interrupt, and went on until its time was up."""
+    result, delivered = _interrupted_during(
+        start(),
+        lambda process: InterpreterResult(
+            process=InterpreterProcess(reason="timed_out", process_id=process)
+        ),
+        timeout=3,
+    )
+
+    assert delivered == [True]
+    assert not result.execution_ok
+    assert result.execution_error == "Execution timed out after 3 seconds"
+    assert result.interrupted
+
+
+@pytest.mark.parametrize(("signal", "ok"), [("INT", True), ("KILL", False)])
+def test_an_interrupted_run_that_lost_its_kernel_failed(start, signal, ok):
+    """One still queued ends on the interrupt itself; any other signal is a loss."""
+    result, _ = _interrupted_during(
+        start(),
+        lambda process: InterpreterResult(
+            process=InterpreterProcess(reason="signaled", signal=signal, process_id=process)
+        ),
+    )
+
+    assert result.execution_ok is ok
+    assert result.interrupted
+    assert not result.success
+
+
+def test_an_interrupt_that_was_not_delivered_interrupted_nothing(start, monkeypatch):
+    def refuse(*_, **__):
+        raise RuntimeError("no route")
+
+    monkeypatch.setattr(fakes.FakeProcessHandle, "kill", refuse)
+    result, delivered = _interrupted_during(
+        start(),
+        lambda process: InterpreterResult(
+            process=InterpreterProcess(reason="exited", process_id=process)
+        ),
+    )
+
+    assert delivered == [False]
+    assert result.success
+    assert not result.interrupted
 
 
 def test_an_interrupt_with_nothing_running_delivers_nothing(start):
@@ -566,9 +684,10 @@ def test_an_allowlist_of_nothing_is_refused(project):
     assert project.v2.calls == []
 
 
-def test_a_sandbox_that_did_not_start_is_deleted(project):
+@pytest.mark.parametrize("delete_on_stop", [True, False])
+def test_a_sandbox_that_did_not_start_is_deleted(project, delete_on_stop):
     project.v2.next = {"state": "starting"}
-    sandbox = DaytonaSandbox()
+    sandbox = DaytonaSandbox(delete_on_stop=delete_on_stop)
 
     with pytest.raises(SandboxConnectionError, match="did not start"):
         sandbox.start()
@@ -576,6 +695,18 @@ def test_a_sandbox_that_did_not_start_is_deleted(project):
     assert project.v2.sandboxes == {}
     assert project.closed == 1
     assert not sandbox.is_started
+
+
+def test_a_start_that_fails_after_the_sandbox_is_there_deletes_it(project, monkeypatch):
+    def refuse(*_):
+        raise RuntimeError("no context")
+
+    monkeypatch.setattr(DaytonaSandbox, "create_context", refuse)
+    with pytest.raises(RuntimeError, match="no context"):
+        DaytonaSandbox(delete_on_stop=False).start()
+
+    assert project.v2.sandboxes == {}
+    assert project.closed == 1
 
 
 def test_a_python_version_is_an_image_imported_on_the_way(start, project):

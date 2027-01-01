@@ -23,7 +23,10 @@ password once written. The base-reader session's login token is set for the
 base's host before the build and deleted after it, whether the build
 succeeded or not, so no standing credential is left in an account Datalayer
 does not control. Two builds at once share the host: the credential goes with
-the last of them, and only while it is still the one this process wrote.
+the last of them. One the owner wrote for that host is never touched: a build
+that would have to replace it is refused, and one written during a build is
+left in place. What a build writes is known by its description, so that the
+credential of a build that died is replaced by the next.
 
 **Steps run as root and the image ends as the contract's user.** Daytona
 honours the base's `USER 1000:100`, `HOME` and `WORKDIR`, so `USER root`
@@ -117,6 +120,10 @@ _PULLS_LOCK = threading.Lock()
 #: the owner wrote.
 _PULL_DESCRIPTION = "datalayer-environment-build"
 
+#: What Daytona calls Docker Hub, whichever of its names it is given.
+_DOCKER_HUB = "index.docker.io"
+_DOCKER_HUB_ALIASES = ("docker.io", "registry-1.docker.io")
+
 
 def daytona_gpu(accelerator_type: str) -> str | None:
     """Daytona's name for an accelerator type, or `None` when Daytona has no such GPU.
@@ -126,6 +133,24 @@ def daytona_gpu(accelerator_type: str) -> str | None:
     """
     name = accelerator_type.strip().upper().replace("_", "-")
     return name if name in DAYTONA_GPUS else None
+
+
+def _registry_host(host: str) -> str:
+    """A registry host, as Daytona lists it."""
+    name = host.strip().lower()
+    return _DOCKER_HUB if name in _DOCKER_HUB_ALIASES else name
+
+
+def _pull_credential(client: Any, host: str) -> Any | None:
+    """What a project holds for a registry host, without its password; `None` for nothing.
+
+    Listed, because Daytona does not serve the reading of one.
+    """
+    wanted = _registry_host(host)
+    return next(
+        (entry for entry in client.registries.iter() if _registry_host(entry.host) == wanted),
+        None,
+    )
 
 
 def _image_name(request: BuildRequest) -> str:
@@ -479,6 +504,9 @@ class Builder(ManagedBuilder):
         Answers with the account and the host it was given for, or `None` when
         the build credential carries no registry login: the base is then
         whatever the project can already reach.
+
+        A credential the owner wrote for that host stops the build: replacing
+        it would lose it, since its password cannot be read back.
         """
         host = str(getattr(self._credential, "registry", "") or "")
         username = str(getattr(self._credential, "username", "") or "")
@@ -489,6 +517,19 @@ class Builder(ManagedBuilder):
         # Written and deleted under the lock, so that a build beginning as
         # another ends does not have its credential deleted by it.
         with _PULLS_LOCK:
+            try:
+                existing = outside_loop(_pull_credential, client, host)
+            except Exception as error:
+                raise self._provider_error("list its registry credentials", error) from error
+            if existing is not None and existing.description != _PULL_DESCRIPTION:
+                raise EnvironmentsError(
+                    BUILD_FAILED,
+                    f"Your Daytona project already has a credential for {host}, and keeps one "
+                    "per registry. This build needs its own there and will not replace yours, "
+                    "whose password could not be restored. Remove it from the project, or "
+                    "build in another Daytona project.",
+                    detail={"variant": self.variant, "registry": host},
+                )
             try:
                 outside_loop(
                     client.registries.set,
@@ -513,21 +554,16 @@ class Builder(ManagedBuilder):
             return
         host = held[1]
 
-        def is_ours() -> bool:
-            # A credential is known by its host alone. One described otherwise
-            # was written over ours by the owner, and is theirs.
-            return any(
-                entry.host == host and entry.description == _PULL_DESCRIPTION
-                for entry in client.registries.iter()
-            )
-
         with _PULLS_LOCK:
             _PULLS[held] -= 1
             if _PULLS[held] > 0:
                 return
             del _PULLS[held]
             try:
-                if outside_loop(is_ours):
+                existing = outside_loop(_pull_credential, client, host)
+                # One described otherwise was written over ours by the owner,
+                # and is theirs.
+                if existing is not None and existing.description == _PULL_DESCRIPTION:
                     outside_loop(client.registries.delete, host)
             except Exception as error:
                 # Best-effort: the build's own result matters more than this

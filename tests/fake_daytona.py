@@ -205,6 +205,7 @@ class FakeProcessHandle:
 
     def kill(self, *, signal="TERM", escalate_after=None, escalate_to=None):
         self._service.killed.append((self._id, signal))
+        self._service.signalled.set()
 
     def stream_logs(self, *, cursor=None, limit=None, encoding="text"):
         for channel, data in self._service.frames:
@@ -219,6 +220,7 @@ class FakeProcesses:
         self._calls: list[Call] = []
         self.running: dict[str, ProcessInfo] = {}
         self.killed: list[tuple[str, str]] = []
+        self.signalled = threading.Event()
         #: What a run that is being followed has written so far.
         self.frames: list[tuple[str, str]] = []
         self.answers: dict[str, ProcessResult] = {

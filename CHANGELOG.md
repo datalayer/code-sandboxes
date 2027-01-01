@@ -27,15 +27,21 @@
   - `max_lifetime` is 24 hours at most, and cannot be turned off.
 - **No Daytona sandbox is left behind.** Each is created with an idle timeout and
   a lifetime that deletes it in any state, a stopped one included. A start that
-  fails deletes what it made.
+  fails deletes its sandbox, with `delete_on_stop=False` too, and a
+  `build_artifact` that fails deletes its image.
 - **More from a Daytona run.** Figures, HTML and the other rich results come
   back, `interrupt()` interrupts and keeps the variables, and output reaches
-  `on_stdout` and `on_stderr` while the run lasts.
+  `on_stdout` and `on_stderr` while the run lasts. A callback that raises
+  interrupts the run. A run is `interrupted` only when the interrupt reached
+  it, and one that runs out of time says so even after an interrupt.
 - **Environments build a Daytona image**, where they built a snapshot, and the
   launch argument is `image`. A Daytona image holds no CPU, memory, GPU or
   region: pass them at launch. An artifact built as a snapshot has to be built
   again. `build_artifact` for Daytona takes `image_name`, where it took
   `snapshot_name`.
+- **A Daytona build never replaces a registry credential of the owner's.** A
+  project holds one per registry: with one already there for the registry of
+  the base, the build is refused and says so.
 - A failure reported by a variant through the base class raises
   `SandboxExecutionError` with its reason, where it raised a `TypeError`.
 

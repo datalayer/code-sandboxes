@@ -33,7 +33,7 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 from ...base import Sandbox, marks_execution
@@ -105,6 +105,10 @@ MAX_PREVIEW_LINK = 7 * 24 * 3600
 #: How long a run goes before its output is followed. Most are over by then,
 #: and a run that is over has answered with all of it.
 LIVE_AFTER = 0.25
+
+#: How long a run nobody waits for any more is given to end on its interrupt,
+#: in seconds. Daytona itself gives code that is out of time as long.
+INTERRUPT_TIMEOUT = 15.0
 
 #: The image a GPU sandbox starts from when none is named: Daytona has a
 #: default image for a plain sandbox and none for a GPU one.
@@ -282,6 +286,10 @@ class DaytonaSandbox(Sandbox):
         #: default namespace and never need a second.
         self._contexts: dict[str, Any] = {}
         self._execution_count = 0
+        #: The Daytona processes an interrupt was sent to, by id: a run is
+        #: interrupted when its own process is one of them, and not because an
+        #: interrupt was asked for.
+        self._interrupted: set[str] = set()
         #: Where a relative path starts from, asked for once.
         self._home: str | None = None
         self._jupyter_endpoint: JupyterServerEndpoint | None = None
@@ -441,39 +449,43 @@ class DaytonaSandbox(Sandbox):
         try:
             self._sandbox = outside_loop(self._create, arguments, gpus, builder)
             self._require_started()
+            self._default_context = self.create_context("default")
+            self._info = self._describe(self._sandbox, gpus)
         except BaseException:
-            # A sandbox that did not come up is not one to keep: it would hold
-            # its place, and its price, until a timer ended it.
-            self._discard()
+            # A sandbox that did not come up is not one to keep, whatever was
+            # asked for the end of one that did: it would hold its place, and
+            # its price, until a timer ended it.
+            self._discard(keep=False)
             raise
         self._volume_mounts.created()
+        self._started = True
 
-        self._default_context = self.create_context("default")
-        image = self._sandbox.image
-        self._info = SandboxInfo(
-            id=self._sandbox.id,
+    def _describe(self, sandbox: Any, gpus: list[str]) -> SandboxInfo:
+        """The record of the sandbox that was just created."""
+        image = sandbox.image
+        return SandboxInfo(
+            id=sandbox.id,
             variant="daytona",
             status=SandboxStatus.RUNNING,
             created_at=time.time(),
             name=self.config.name,
             metadata={
-                "daytona_sandbox_id": self._sandbox.id,
+                "daytona_sandbox_id": sandbox.id,
                 "image": (image.name or image.id) if image is not None else None,
-                "region": self._sandbox.region or self._region,
+                "region": sandbox.region or self._region,
                 "spot": self._spot,
             },
             # What the create answered, or what was asked for where it said
             # nothing: reading the rest back would be a request every start
             # makes and few callers look at.
             resources=ResourceConfig(
-                cpu=self._sandbox.cpu or self.config.cpu_limit,
-                memory=self._sandbox.memory_mib or self._memory_mib(),
-                gpu=self._sandbox.gpu_type or (gpus[0] if gpus else None),
-                gpu_count=self._sandbox.gpu_count or self._gpu_count,
+                cpu=sandbox.cpu or self.config.cpu_limit,
+                memory=sandbox.memory_mib or self._memory_mib(),
+                gpu=sandbox.gpu_type or (gpus[0] if gpus else None),
+                gpu_count=sandbox.gpu_count or self._gpu_count,
             ),
             config=self.config,
         )
-        self._started = True
 
     def _create(self, arguments: dict[str, Any], gpus: list[str], builder: Any | None) -> Any:
         """The one request a start makes, or the image and then that request."""
@@ -658,26 +670,28 @@ class DaytonaSandbox(Sandbox):
         return v2.Resources(cpu=cpu, cpu_max=cpu, memory_mib=memory, memory_max_mib=memory)
 
     def stop(self) -> None:
-        # Guarded on the resource itself, not `_started`: `start()` has a
-        # sandbox well before it marks itself started, and a failure between
-        # the two would otherwise leave one running that nothing stops.
         if self._sandbox is None:
             return
-        self._discard()
+        self._discard(keep=self._persistent)
         self._jupyter_endpoint = None
         self._contexts.clear()
+        self._interrupted.clear()
         self._home = None
         self._volume_mounts.stopped()
         self._started = False
         if self._info:
             self._info.status = SandboxStatus.STOPPED
 
-    def _discard(self) -> None:
-        """End the remote sandbox, if there is one, and let go of the client."""
+    def _discard(self, *, keep: bool) -> None:
+        """End the remote sandbox, if there is one, and let go of the client.
+
+        To `keep` it is to stop it, its disk left in the project; otherwise it
+        is deleted.
+        """
         sandbox, self._sandbox = self._sandbox, None
         client, self._daytona = self._daytona, None
         if sandbox is not None:
-            end = sandbox.stop if self._persistent else sandbox.delete
+            end = sandbox.stop if keep else sandbox.delete
             try:
                 outside_loop(end, timeout=STOP_TIMEOUT)
             except Exception as error:
@@ -767,8 +781,8 @@ class DaytonaSandbox(Sandbox):
                 )
         return self._sandbox.interpreter.run(code, timeout=seconds, **where)
 
-    def _frames(self, code: str) -> Iterator[Any] | None:
-        """The output of the execution of `code`, as it is written; `None` while it runs nowhere."""
+    def _process_of(self, code: str) -> Any | None:
+        """The process of the execution of `code`; `None` while it runs nowhere."""
         processes = self._sandbox.process
         running = [
             process
@@ -777,9 +791,7 @@ class DaytonaSandbox(Sandbox):
         ]
         if not running:
             return None
-        latest = max(running, key=lambda process: process.created_at)
-        events = processes.connect(latest.id).stream_logs()
-        return (event.frame for event in events if event.type == "log")
+        return processes.connect(max(running, key=lambda process: process.created_at).id)
 
     def _run_live(  # noqa: C901
         self, run: Callable[[], Any], code: str, take: Callable[[Any], None]
@@ -792,9 +804,13 @@ class DaytonaSandbox(Sandbox):
         What was not followed in time is in the answer, which is why nothing
         waits for the follower, and why one that fails costs nothing but the
         early look.
+
+        A callback that raises, or a Ctrl-C here, ends the run as well: nobody
+        is left to take its answer, and it would go on beside the next one.
         """
         said: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         over = threading.Event()
+        followed: list[Any] = []
 
         def execute() -> None:
             try:
@@ -807,16 +823,18 @@ class DaytonaSandbox(Sandbox):
         def follow() -> None:
             # The run may still be on its way to the interpreter, which a first
             # one waits for: looked for again, less and less often.
-            frames, pause = None, LIVE_AFTER
+            process, pause = None, LIVE_AFTER
             try:
-                while frames is None:
+                while process is None:
                     if over.wait(pause):
                         return
-                    frames, pause = self._frames(code), pause * 2
-                for frame in frames:
+                    process, pause = self._process_of(code), pause * 2
+                followed.append(process)
+                for event in process.stream_logs():
                     if over.is_set():
                         return
-                    said.put(("frame", frame))
+                    if event.type == "log":
+                        said.put(("frame", event.frame))
             except Exception:
                 logger.debug("The output of a Daytona run was not followed", exc_info=True)
 
@@ -827,13 +845,45 @@ class DaytonaSandbox(Sandbox):
                 name=f"daytona-{work.__name__}",
                 daemon=True,
             ).start()
-        while True:
-            kind, value = said.get()
-            if kind == "reply":
-                return value
-            if kind == "error":
-                raise value
-            take(value)
+        try:
+            while (answer := said.get())[0] == "frame":
+                take(answer[1])
+        except BaseException:
+            self._end_run(code, followed, over)
+            raise
+        kind, value = answer
+        if kind == "error":
+            raise value
+        return value
+
+    def _end_run(self, code: str, followed: list[Any], over: threading.Event) -> None:
+        """Interrupt the run of `code`, and wait for it to be `over`.
+
+        That run alone, and once: its variables are kept, and so is whatever
+        runs in another context. It may still be on its way to the
+        interpreter, and is then interrupted when it gets there.
+        """
+        deadline = time.monotonic() + INTERRUPT_TIMEOUT
+        sent, pause = False, 0.0
+        while not over.wait(pause):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "A Daytona run did not end within %g seconds of its interrupt, and may "
+                    "still be running in the sandbox %s",
+                    INTERRUPT_TIMEOUT,
+                    self.sandbox_id,
+                )
+                return
+            pause = LIVE_AFTER
+            if sent:
+                continue
+            try:
+                process = followed[0] if followed else outside_loop(self._process_of, code)
+                if process is not None:
+                    outside_loop(process.kill, signal="INT")
+                    sent = True
+            except Exception:
+                logger.debug("Could not interrupt a Daytona run yet", exc_info=True)
 
     @marks_execution
     def run_code(  # noqa: C901
@@ -886,11 +936,11 @@ class DaytonaSandbox(Sandbox):
             self._forget_ended_context(context, error)
             return answer(execution_ok=False, execution_error=self._failure_reason(error))
 
-        interrupted = self._interrupt_requested.is_set()
-        elapsed = time.time() - started_at
-        failure = None if interrupted else self._unfinished(reply, seconds, elapsed)
+        interrupted = reply.process.process_id in self._interrupted
+        self._interrupted.discard(reply.process.process_id)
+        failure = self._unfinished(reply, seconds, time.time() - started_at, interrupted)
         if failure is not None:
-            return answer(execution_ok=False, execution_error=failure)
+            return answer(execution_ok=False, execution_error=failure, interrupted=interrupted)
 
         results = [
             Result(data=dict(output.data), is_main_result=output.is_main_result)
@@ -919,18 +969,22 @@ class DaytonaSandbox(Sandbox):
         )
 
     @staticmethod
-    def _unfinished(reply: Any, seconds: float, elapsed: float) -> str | None:
+    def _unfinished(reply: Any, seconds: float, elapsed: float, interrupted: bool) -> str | None:
         """Why a run that answered did not run to its end, or `None` when it did.
 
         Code that RAISED did run, and its error is the answer. Running out of
         time reads the same when the code ends on the interrupt Daytona sends
-        it, a `KeyboardInterrupt`, so the clock tells the two apart.
+        it, a `KeyboardInterrupt`, so the clock tells the two apart. Code we
+        `interrupted` before it reached the interpreter ends on the signal
+        itself, which is what was asked for.
         """
         ended = reply.process
-        interrupted = reply.error is not None and reply.error.name == "KeyboardInterrupt"
-        if ended.reason == "timed_out" or (interrupted and 0 < seconds <= elapsed):
+        cut_short = reply.error is not None and reply.error.name == "KeyboardInterrupt"
+        if ended.reason == "timed_out" or (cut_short and 0 < seconds <= elapsed):
             return f"Execution timed out after {seconds:g} seconds"
         if ended.reason == "exited" or reply.error is not None:
+            return None
+        if interrupted and ended.reason == "signaled" and ended.signal == "INT":
             return None
         detail = f" by {ended.signal}" if ended.signal else ""
         return (
@@ -956,11 +1010,20 @@ class DaytonaSandbox(Sandbox):
             return False
         delivered = False
         try:
-            for process in outside_loop(sandbox.process.list, state="running", kind="code").items:
-                outside_loop(sandbox.process.connect(process.id).kill, signal="INT")
-                delivered = True
+            running = outside_loop(sandbox.process.list, state="running", kind="code").items
         except Exception:
             logger.warning("Could not interrupt the Daytona sandbox", exc_info=True)
+            return False
+        for process in running:
+            # Said before it is sent: the run may be over, and read this,
+            # before Daytona has answered the signal.
+            self._interrupted.add(process.id)
+            try:
+                outside_loop(sandbox.process.connect(process.id).kill, signal="INT")
+                delivered = True
+            except Exception:
+                self._interrupted.discard(process.id)
+                logger.warning("Could not interrupt a Daytona run", exc_info=True)
         return delivered
 
     def _get_internal_variable(self, name: str, context: Context | None = None) -> Any:

@@ -312,6 +312,40 @@ class TestTheCredentialOfTheBase:
         a_builder().build(a_request())
         assert registries.entries[self.HOST].username == "owner"
 
+    @pytest.mark.parametrize("description", [None, "the team's own"])
+    def test_one_the_owner_already_has_is_never_replaced(self, project, description) -> None:
+        registries = project.v2.registries
+        registries.set(
+            self.HOST, username="owner", kind="basic", password="x", description=description
+        )
+        with pytest.raises(EnvironmentsError) as raised:
+            a_builder().build(a_request())
+        assert raised.value.code.code == BUILD_FAILED.code
+        assert f"already has a credential for {self.HOST}" in raised.value.message
+        assert registries.entries[self.HOST].username == "owner"
+        assert project.v2.images.made() == []
+        assert not adapter._PULLS
+
+    def test_docker_hub_is_one_registry_whatever_it_is_called(self, project) -> None:
+        class Hub(Credential):
+            registry = "docker.io"
+
+        project.v2.registries.set("index.docker.io", username="o", kind="basic", password="x")
+        with pytest.raises(EnvironmentsError, match="already has a credential"):
+            a_builder(credential=Hub()).build(a_request())
+
+    def test_one_a_dead_build_left_does_not_stop_the_next(self, project) -> None:
+        registries = project.v2.registries
+        registries.set(
+            self.HOST,
+            username="AWS",
+            kind="basic",
+            password="expired",
+            description=adapter._PULL_DESCRIPTION,
+        )
+        assert a_builder().build(a_request()).immutable_reference
+        assert registries.entries == {}
+
     def test_none_is_written_with_no_pull_credential(self, project) -> None:
         a_builder(credential=NoRegistryCredential()).build(a_request())
         assert project.v2.registries._calls == []

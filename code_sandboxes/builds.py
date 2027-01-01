@@ -43,6 +43,7 @@ build, and that only through a client the caller may hand in.
 from __future__ import annotations
 
 import json
+import logging
 import posixpath
 import shlex
 from pathlib import Path
@@ -54,6 +55,8 @@ from .exceptions import SandboxConfigurationError
 
 if TYPE_CHECKING:
     from .base import Sandbox
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ENVIRONMENT_CONTENTS_MANIFEST",
@@ -294,19 +297,40 @@ def _build_daytona(
     try:
         # A build is submitted, and answered with before it is over.
         made = outside_loop(client.v2.images.build, image, name=name)
-        made = outside_loop(
-            client.v2.images.get, made.id, wait="ready", timeout=DAYTONA_BUILD_TIMEOUT
-        )
+        # One ready at once was there before, and is nobody's to delete.
+        if made.status != "ready":
+            try:
+                _wait_for_daytona_image(client, made.id, name)
+            except BaseException:
+                # Nothing records it, and it would hold its name.
+                _discard_daytona_image(client, made.id)
+                raise
     finally:
         if daytona_client is None:
             client.close()
+    return BuiltArtifact(
+        provider="daytona", reference=name, entries=list(build.entries), image=image
+    )
+
+
+def _wait_for_daytona_image(client: Any, image_id: str, name: str) -> None:
+    from .sandboxes.daytona.client import outside_loop
+
+    made = outside_loop(client.v2.images.get, image_id, wait="ready", timeout=DAYTONA_BUILD_TIMEOUT)
     if made.status != "ready":
         raise SandboxConfigurationError(
             f"Daytona could not build the image {name!r}: {made.error or made.status}"
         )
-    return BuiltArtifact(
-        provider="daytona", reference=name, entries=list(build.entries), image=image
-    )
+
+
+def _discard_daytona_image(client: Any, image_id: str) -> None:
+    """Delete an image whose build failed; never a second reason to fail."""
+    from .sandboxes.daytona.client import outside_loop
+
+    try:
+        outside_loop(client.v2.images.delete, image_id)
+    except Exception as error:
+        logger.warning("Could not delete the Daytona image %s: %s", image_id, error)
 
 
 def build_artifact(
