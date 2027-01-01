@@ -73,7 +73,7 @@ jobs:
           activate-environment: true
           enable-cache: true
           cache-dependency-glob: pyproject.toml
-          cache-suffix: ${{ inputs.install-extras }}
+          cache-suffix: ${{ github.workflow }}
 
       - name: Install dependencies
         run: |
