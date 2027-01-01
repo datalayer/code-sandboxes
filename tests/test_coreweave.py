@@ -465,3 +465,29 @@ def test_the_sdk_is_only_needed_when_the_sandbox_starts():
 
     assert isinstance(sandbox, CoreWeaveSandbox)
     assert not sandbox.is_started
+
+
+def test_a_container_that_never_runs_is_given_back(monkeypatch):
+    """`run` answers at once: the container is there before the wait for it fails."""
+    asked: list[_FakeCoreWeaveSandbox] = []
+
+    class _NeverRuns(_FakeCoreWeaveSandbox):
+        @classmethod
+        def run(cls, **params):
+            asked.append(cls(**params))
+            return asked[-1]
+
+        def wait(self, timeout=None):
+            raise TimeoutError("no runner")
+
+    sandbox = CoreWeaveSandbox()
+    module = "code_sandboxes.sandboxes.coreweave.coreweave"
+    monkeypatch.setattr(f"{module}._import_cwsandbox", lambda: SimpleNamespace(Sandbox=_NeverRuns))
+    monkeypatch.setattr(sandbox, "_apply_credentials", lambda: None)
+    monkeypatch.setattr(sandbox, "_run_params", lambda cwsandbox: {})
+
+    with pytest.raises(TimeoutError, match="no runner"):
+        sandbox.start()
+
+    assert [container.stopped for container in asked] == [True]
+    assert sandbox.is_started is False

@@ -539,3 +539,29 @@ def test_a_sandbox_started_without_connect_connects_when_first_run(creating_clie
 
     assert sandbox._runtime.starts == 1
     assert result.execution_ok, result.execution_error
+
+
+def test_a_runtime_whose_kernel_never_answers_is_given_back(creating_client, monkeypatch):
+    """The runtime is created, and paid for, before its kernel is reached."""
+    stopped: list[str] = []
+    monkeypatch.setattr(
+        _Runtime, "stop", lambda self: stopped.append(self.runtime_name), raising=False
+    )
+    with monkeypatch.context() as first:
+        first.setattr(_Runtime, "start", _refused)
+        sandbox = DatalayerSandbox(SandboxConfig(name="speed"))
+        with pytest.raises(SandboxConnectionError, match="the ingress refused"):
+            sandbox.start()
+
+    assert stopped == ["sb-01new"]
+    assert sandbox.is_started is False
+
+    # The same sandbox can be started again, and is stopped as any other.
+    sandbox.start()
+    assert sandbox.is_started is True
+    sandbox.stop()
+    assert stopped == ["sb-01new", "sb-01new"]
+
+
+def _refused(self) -> None:
+    raise RuntimeError("the ingress refused")

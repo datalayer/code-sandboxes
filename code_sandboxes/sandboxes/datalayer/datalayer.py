@@ -456,7 +456,16 @@ class DatalayerSandbox(Sandbox):
         """
         if self._started:
             return
+        try:
+            self._start()
+        except BaseException:
+            # The runtime is created, and paid for, well before its kernel
+            # answers, and `stop()` has nothing to do on a sandbox that did
+            # not start.
+            self._release()
+            raise
 
+    def _start(self) -> None:
         egress = self._egress()
 
         try:
@@ -599,6 +608,13 @@ class DatalayerSandbox(Sandbox):
         if not self._started:
             return
 
+        self._release()
+        self._started = False
+        if self._info:
+            self._info.status = SandboxStatus.STOPPED
+
+    def _release(self) -> None:
+        """Let go of what a start took: the runtime, its kernel, the client."""
         try:
             if self._runtime:
                 if hasattr(self._runtime, "stop"):
@@ -610,9 +626,6 @@ class DatalayerSandbox(Sandbox):
 
         self._runtime = None
         self._client = None
-        self._started = False
-        if self._info:
-            self._info.status = SandboxStatus.STOPPED
 
     def _do_interrupt(self) -> bool:
         """Stop the code that is running, through the runtime's own client.
