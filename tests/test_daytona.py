@@ -30,6 +30,7 @@ from code_sandboxes.exceptions import (
     SandboxConfigurationError,
     SandboxConnectionError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     VariableNotFoundError,
 )
 from code_sandboxes.manage import SandboxManagementError, get_manager, manageable_variants
@@ -892,6 +893,64 @@ def test_a_stop_that_fails_is_said_and_one_that_is_slow_is_not(start, caplog):
 
 def test_stop_is_a_true_no_op_before_anything_was_ever_created():
     DaytonaSandbox(config=SandboxConfig(timeout=10.0)).stop()
+
+
+def _ended(sandbox):
+    """What Daytona does at the end of a sandbox's life, and what it answers then."""
+    remote = sandbox._sandbox
+    remote._client.sandboxes.pop(remote.id)
+    return v2.NotFoundError("sandbox not found", status_code=404, code="NOT_FOUND")
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda sandbox: sandbox.run_code("1"),
+        lambda sandbox: sandbox.run_code("1", on_stdout=print),
+        lambda sandbox: sandbox.commands.run("ls"),
+        lambda sandbox: sandbox.get_variable("x"),
+    ],
+    ids=["run", "live-run", "command", "variable"],
+)
+def test_a_sandbox_daytona_ended_is_gone_and_not_a_failed_run(start, ask, caplog):
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = _ended(sandbox)
+
+    with pytest.raises(SandboxNotFoundError, match="has ended the sandbox sbx_1") as raised:
+        ask(sandbox)
+
+    assert raised.value.sandbox_id == "sbx_1"
+    # Nor is there anything to warn about when it is let go of.
+    sandbox._sandbox.ending = v2.NotFoundError("sandbox not found", status_code=404)
+    sandbox.stop()
+    assert not caplog.records
+
+
+def test_a_file_of_a_sandbox_daytona_ended_is_not_a_missing_file(start, monkeypatch):
+    sandbox = start()
+    gone = _ended(sandbox)
+
+    def refuse(*_, **__):
+        raise gone
+
+    monkeypatch.setattr(sandbox._sandbox.fs, "read_bytes", refuse)
+    monkeypatch.setattr(sandbox._sandbox.fs, "write_bytes", refuse)
+    with pytest.raises(SandboxNotFoundError):
+        sandbox._read_file("/a")
+    with pytest.raises(SandboxNotFoundError):
+        sandbox._write_file("/a", b"")
+
+
+def test_an_answer_that_is_not_about_the_sandbox_is_a_failed_run(start):
+    """The sandbox is asked for before it is called gone, and is there."""
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = v2.NotFoundError("no such thing", status_code=404)
+
+    result = sandbox.run_code("1")
+
+    assert not result.execution_ok
+    assert "no such thing" in result.execution_error
+    assert sandbox.run_code("1").success
 
 
 # --- Jupyter --------------------------------------------------------------

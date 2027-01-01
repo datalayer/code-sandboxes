@@ -22,7 +22,7 @@ from __future__ import annotations
 import importlib
 import re
 from collections.abc import Mapping
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -224,6 +224,19 @@ class BuildRequest(_Model):
         return self
 
 
+class ClosingBuilder:
+    """`close()`, and `with`, for a builder: nothing to let go of unless it says so."""
+
+    def close(self) -> None:
+        """Let go of what the builder opened itself. Twice is once."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        self.close()
+
+
 @runtime_checkable
 class EnvironmentBuilder(Protocol):
     """The eight operations of a variant's builder."""
@@ -247,6 +260,12 @@ class EnvironmentBuilder(Protocol):
     def exists(self, artifact: ArtifactReference) -> bool: ...
 
     def delete(self, artifact: ArtifactReference) -> None: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> Self: ...
+
+    def __exit__(self, *_error: object) -> None: ...
 
 
 #: What launching an artifact means to each variant that has one to launch

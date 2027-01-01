@@ -474,6 +474,43 @@ class TestCancellingABuild:
         assert builder.build(a_request()).provider_artifact_id
 
 
+class TestClosingABuilder:
+    def test_it_closes_the_client_it_opened_once(self, project) -> None:
+        with a_builder() as builder:
+            builder.build(a_request())
+            builder.exists(an_artifact())
+            assert project.closed == 0
+        builder.close()
+        assert project.closed == 1
+
+    def test_one_that_opened_nothing_closes_nothing(self, project) -> None:
+        a_builder().close()
+        assert (project.configs, project.closed) == ([], 0)
+
+    def test_a_build_under_way_keeps_the_client_to_its_end(self, project, monkeypatch) -> None:
+        """A cancelled build is left to finish, and has its credential to take back."""
+        builder = a_builder()
+        follow = project.v2.images.follow_build_logs
+        closed: list[int] = []
+
+        def closes_meanwhile(image_id, /, **options):
+            builder.close()
+            closed.append(project.closed)
+            return follow(image_id, **options)
+
+        monkeypatch.setattr(project.v2.images, "follow_build_logs", closes_meanwhile)
+        builder.build(a_request())
+        assert closed == [0]
+        assert project.v2.registries.entries == {}
+        assert (len(project.configs), project.closed) == (1, 1)
+
+    def test_an_operation_after_it_leaves_no_client_open(self, project) -> None:
+        builder = a_builder()
+        builder.close()
+        builder.exists(an_artifact())
+        assert (len(project.configs), project.closed) == (1, 1)
+
+
 class TestDeletingAnImage:
     def test_it_is_deleted_by_id_and_twice_is_a_success(self, project) -> None:
         """A name can be given again, and a sweep that died half way deletes twice."""
@@ -532,6 +569,24 @@ class TestSmokeTestingAnImage:
         assert created.kwargs["lifecycle_policy"]["timeout_seconds"] == 3600
         assert project.v2.sandboxes == {}
         assert project.configs[-1].api_key == "owners-daytona-key"
+
+    @pytest.mark.parametrize(
+        ("resources", "cpu", "memory_mib"),
+        [
+            ({}, 1, 2048),
+            ({"sizeClass": "medium"}, 4, 8192),
+            ({"sizeClass": "large"}, 8, 16384),
+            ({"sizeClass": "large", "hints": {"memoryGi": 12}}, 8, 12288),
+        ],
+    )
+    def test_it_runs_on_the_machine_of_its_size_class(
+        self, project, tier, resources, cpu, memory_mib
+    ) -> None:
+        request = a_request(spec={"resources": resources})
+        a_builder().smoke_test(an_artifact(), environment=request.environment)
+        machine = project.v2.created.kwargs["resources"]
+        assert (machine.cpu, machine.cpu_max) == (cpu, cpu)
+        assert (machine.memory_mib, machine.memory_max_mib) == (memory_mib, memory_mib)
 
     def test_its_restart_is_a_new_sandbox_of_the_same_image(self, project, tier) -> None:
         a_builder().smoke_test(an_artifact(), environment=a_request().environment)

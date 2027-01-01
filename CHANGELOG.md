@@ -32,7 +32,8 @@
 - **More from a Daytona run.** Figures, HTML and the other rich results come
   back, `interrupt()` interrupts and keeps the variables, and output reaches
   `on_stdout` and `on_stderr` while the run lasts. A callback that raises
-  interrupts the run. A run is `interrupted` only when the interrupt reached
+  interrupts the run. A call on a sandbox Daytona has ended, by its timers or
+  otherwise, raises `SandboxNotFoundError`. A run is `interrupted` only when the interrupt reached
   it, and one that runs out of time says so even after an interrupt.
 - **Environments build a Daytona image**, where they built a snapshot, and the
   launch argument is `image`. A Daytona image holds no CPU, memory, GPU or
@@ -42,6 +43,10 @@
 - **A Daytona build never replaces a registry credential of the owner's.** A
   project holds one per registry: with one already there for the registry of
   the base, the build is refused and says so.
+- **An Environment builder has `close()`**, and works in a `with`. The Daytona
+  one closes the client it opened, once no operation uses it any more.
+- The smoke test of a Daytona image runs on the CPUs and the memory of the
+  version's size class, where a hint does not say otherwise.
 - A failure reported by a variant through the base class raises
   `SandboxExecutionError` with its reason, where it raised a `TypeError`.
 

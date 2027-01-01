@@ -53,6 +53,7 @@ from ...exceptions import (
     SandboxConfigurationError,
     SandboxConnectionError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     SandboxNotStartedError,
     VariableNotFoundError,
 )
@@ -361,7 +362,7 @@ class DaytonaSandbox(Sandbox):
 
         value = resolved_options(options)
         budget = max(1, math.ceil(value.install_timeout))
-        response = outside_loop(
+        response = self._reach(
             self._sandbox.process.run, preparation_command(value), execution_timeout=budget
         )
         if response.reason != "exited" or response.exit_code != 0:
@@ -373,7 +374,7 @@ class DaytonaSandbox(Sandbox):
         # A SIGNED link, which carries its own token and is good for as long as
         # asked: the endpoint is handed to clients that keep it for the life of
         # the sandbox, and the token of a plain preview link expires before.
-        link = outside_loop(
+        link = self._reach(
             self._sandbox.ports.signed_preview_link,
             value.port,
             expires_in_seconds=min(self._lifetime(), MAX_PREVIEW_LINK),
@@ -698,8 +699,9 @@ class DaytonaSandbox(Sandbox):
                 # The request is accepted before the wait, so running out of
                 # time is not a failure to stop; anything else may be, and the
                 # timers of the sandbox then end it.
-                if isinstance(error, import_daytona().v2.RequestTimeoutError):
-                    logger.debug("Daytona is still ending the sandbox %s", sandbox.id)
+                v2 = import_daytona().v2
+                if isinstance(error, (v2.RequestTimeoutError, v2.NotFoundError)):
+                    logger.debug("Daytona is ending, or has ended, the sandbox %s", sandbox.id)
                 else:
                     logger.warning(
                         "Could not end the Daytona sandbox %s, which its timeouts will: %s",
@@ -747,6 +749,49 @@ class DaytonaSandbox(Sandbox):
                     "capacity with spot=False."
                 )
         return f"Failed to execute code on Daytona: {error}"
+
+    def _reach(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Ask something of the sandbox, and say so when there is none any more."""
+        try:
+            return outside_loop(call, *args, **kwargs)
+        except Exception as error:
+            self._raise_if_gone(error)
+            raise
+
+    def _raise_if_gone(self, error: Exception) -> None:
+        """Raise `SandboxNotFoundError` when Daytona has ended this sandbox.
+
+        Its timers end a sandbox whoever still holds it, and no retry helps
+        then: a new one has to be started. What a call on it is answered could
+        also be said of a context or a file, so the sandbox itself is asked
+        for, and only after an answer that may mean it.
+        """
+        v2 = import_daytona().v2
+        sandbox = self._sandbox
+        if sandbox is None or not isinstance(
+            error, (v2.NotFoundError, v2.GoneError, v2.SandboxNotRunningError)
+        ):
+            return
+        if isinstance(error, (v2.SessionNotFoundError, v2.SessionEndedError, v2.FileNotFoundError)):
+            return
+        try:
+            outside_loop(sandbox.refresh_data)
+            ended = sandbox.state in ("destroying", "destroyed")
+        except v2.NotFoundError:
+            ended = True
+        except Exception:
+            logger.debug("Could not ask for the sandbox %s", sandbox.id, exc_info=True)
+            return
+        if not ended:
+            return
+        evicted = (
+            f" It was spot capacity, reclaimed at {at}." if (at := sandbox.spot_evicted_at) else ""
+        )
+        raise SandboxNotFoundError(
+            sandbox.id,
+            f"Daytona has ended the sandbox {sandbox.id}: it was deleted, or reached its idle "
+            f"timeout or the end of its life.{evicted} Start a new one.",
+        ) from error
 
     def _interpreter_context(self, context: Context | None) -> Any | None:
         """The Daytona context one of ours stands for, made on first use.
@@ -933,6 +978,7 @@ class DaytonaSandbox(Sandbox):
             stdout.finish(reply.logs.stdout)
             stderr.finish(reply.logs.stderr)
         except Exception as error:
+            self._raise_if_gone(error)
             self._forget_ended_context(context, error)
             return answer(execution_ok=False, execution_error=self._failure_reason(error))
 
@@ -1081,7 +1127,7 @@ class DaytonaSandbox(Sandbox):
         if posixpath.isabs(path):
             return path
         if self._home is None:
-            answer = outside_loop(self._sandbox.process.run, "pwd")
+            answer = self._reach(self._sandbox.process.run, "pwd")
             if answer.exit_code != 0:
                 raise SandboxExecutionError(
                     "DaytonaError",
@@ -1100,14 +1146,14 @@ class DaytonaSandbox(Sandbox):
         """
         if not self._started or self._sandbox is None:
             raise SandboxNotStartedError()
-        outside_loop(self._sandbox.fs.write_bytes, self._absolute(path), content)
+        self._reach(self._sandbox.fs.write_bytes, self._absolute(path), content)
 
     def _read_file(self, path: str) -> bytes:
         if not self._started or self._sandbox is None:
             raise SandboxNotStartedError()
         try:
             # 0 lifts the SDK's own ceiling on an answer: a file is as large as it is.
-            return outside_loop(
+            return self._reach(
                 self._sandbox.fs.read_bytes, self._absolute(path), max_response_bytes=0
             )
         except import_daytona().v2.FileNotFoundError as error:

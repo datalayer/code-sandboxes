@@ -24,6 +24,7 @@ from code_sandboxes.environments.builders import (
     CapabilityReport,
     CapabilitySet,
     CheckResult,
+    ClosingBuilder,
     EnvironmentBuilder,
     ValidationResult,
     builder_contract_violations,
@@ -65,7 +66,7 @@ def artifact(**fields: Any) -> ArtifactReference:
     return ArtifactReference(**values)
 
 
-class FakeBuilder:
+class FakeBuilder(ClosingBuilder):
     """Every operation, answering the least a real builder would."""
 
     variant = "datalayer"
@@ -99,6 +100,13 @@ class FakeBuilder:
 
     def delete(self, reference: ArtifactReference) -> None:
         self.deleted.append(reference)
+
+
+@pytest.mark.parametrize("variant", ["datalayer", "e2b", "daytona", "modal"])
+def test_every_builder_can_be_closed_whatever_it_opened(variant: str) -> None:
+    with get_builder(variant) as builder:
+        assert isinstance(builder, EnvironmentBuilder)
+    builder.close()
 
 
 def test_a_complete_builder_honors_the_interface() -> None:

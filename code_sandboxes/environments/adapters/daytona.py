@@ -50,6 +50,7 @@ answers it, from a launched sandbox.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import shlex
 import tempfile
@@ -58,7 +59,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ...exceptions import SandboxConfigurationError
 from ...sandboxes.daytona.client import connect, import_daytona, outside_loop
@@ -115,6 +116,8 @@ DAYTONA_GPUS: tuple[str, ...] = ("H100", "RTX-PRO-6000", "T4")
 #: host, per account and host: the last one out deletes it.
 _PULLS: Counter[tuple[str, str]] = Counter()
 _PULLS_LOCK = threading.Lock()
+
+_Answer = TypeVar("_Answer")
 
 #: What a pull credential of a build is described as, which tells it from one
 #: the owner wrote.
@@ -193,6 +196,24 @@ def _daytona_sdk() -> Any:
         ) from error
 
 
+def _uses_client(operation: Callable[..., _Answer]) -> Callable[..., _Answer]:
+    """Keep the builder's client open for this operation, whoever closes it meanwhile."""
+
+    @functools.wraps(operation)
+    def held(self: Builder, *args: Any, **kwargs: Any) -> _Answer:
+        with self._client_lock:
+            self._client_users += 1
+        try:
+            return operation(self, *args, **kwargs)
+        finally:
+            with self._client_lock:
+                self._client_users -= 1
+            if self._closed:
+                self._close_unused_client()
+
+    return held
+
+
 class Builder(ManagedBuilder):
     """Daytona: the capability half, and the build."""
 
@@ -233,6 +254,10 @@ class Builder(ManagedBuilder):
         self._daytona_sdk = daytona_sdk or _daytona_sdk
         self._connect = connect_with or connect
         self._client_instance: Any = None
+        self._client_lock = threading.Lock()
+        #: The operations under way, which share the client.
+        self._client_users = 0
+        self._closed = False
         #: The builds `cancel` was asked to stop: one whose image is only
         #: finished after the cancel deletes it itself.
         self._cancelled: set[str] = set()
@@ -276,14 +301,37 @@ class Builder(ManagedBuilder):
 
     def _client(self) -> Any:
         """The owner's own Daytona client, built once and reused."""
-        if self._client_instance is None:
+        with self._client_lock:
+            if self._client_instance is None:
+                try:
+                    self._client_instance = self._connect(**self._credentials())
+                except SandboxConfigurationError as error:
+                    raise EnvironmentsError(
+                        PROVIDER_ERROR, str(error), detail={"variant": self.variant}
+                    ) from error
+            return self._client_instance.v2
+
+    def close(self) -> None:
+        """Close the Daytona client this builder opened, if it opened one.
+
+        From any thread, and at any time: an operation still under way, such
+        as a cancelled build that is taking its credential back, keeps the
+        client until it is over. One begun later opens a client of its own and
+        closes it behind itself.
+        """
+        self._closed = True
+        self._close_unused_client()
+
+    def _close_unused_client(self) -> None:
+        with self._client_lock:
+            if self._client_users:
+                return
+            client, self._client_instance = self._client_instance, None
+        if client is not None:
             try:
-                self._client_instance = self._connect(**self._credentials())
-            except SandboxConfigurationError as error:
-                raise EnvironmentsError(
-                    PROVIDER_ERROR, str(error), detail={"variant": self.variant}
-                ) from error
-        return self._client_instance.v2
+                outside_loop(client.close)
+            except Exception as error:
+                self._log(f"The Daytona client could not be closed: {error}")
 
     def _own_findings(
         self, environment: Environment, lock_text: str | None
@@ -324,6 +372,7 @@ class Builder(ManagedBuilder):
 
     # -- Building -------------------------------------------------------------
 
+    @_uses_client
     def build(self, request: BuildRequest) -> ArtifactReference:
         """Build an image from the resolved lock, and keep its id.
 
@@ -573,6 +622,7 @@ class Builder(ManagedBuilder):
 
     # -- Reading the registry ---------------------------------------------------
 
+    @_uses_client
     def inspect(self, artifact: ArtifactReference) -> ArtifactMetadata:
         sdk = self._daytona_sdk()
         client = self._client()
@@ -594,6 +644,7 @@ class Builder(ManagedBuilder):
             labels={"name": image.name or ""},
         )
 
+    @_uses_client
     def exists(self, artifact: ArtifactReference) -> bool:
         sdk = self._daytona_sdk()
         client = self._client()
@@ -605,6 +656,7 @@ class Builder(ManagedBuilder):
             raise self._provider_error("ask whether the image exists", error) from error
         return True
 
+    @_uses_client
     def delete(self, artifact: ArtifactReference) -> None:
         """Remove the image, by id; one already gone is removed.
 
@@ -630,6 +682,7 @@ class Builder(ManagedBuilder):
             raise self._provider_error("delete the image", error) from error
         self._log(f"Deleted the Daytona image {image}")
 
+    @_uses_client
     def cancel(self, request: BuildRequest) -> None:
         """Stop a build: delete the image it is making, now or once it is made.
 
@@ -721,7 +774,10 @@ class Builder(ManagedBuilder):
                 self._log(f"The smoke-test sandbox could not be stopped: {error}")
 
     def _smoke_test_sandbox(self, image: str, spec: EnvironmentSpec) -> Any:
-        """A sandbox of this build's own image, on the machine its spec describes.
+        """A sandbox of this build's own image, on the machine its spec asks for.
+
+        Its CPUs and its memory are its hints', or else its size class's: what
+        passes on Daytona's default machine may not fit on the one it runs on.
 
         Deleted when it stops, and ended by Daytona itself within
         `_SMOKE_TEST_SECONDS` should this process not live to do it.
@@ -729,14 +785,15 @@ class Builder(ManagedBuilder):
         from ...models import SandboxConfig
         from ...sandboxes.daytona import DaytonaSandbox
 
-        accelerator, hints = spec.resources.accelerator, spec.resources.hints
+        accelerator = spec.resources.accelerator
+        cpu, memory_gi = spec.resources.machine()
         wants_gpu = accelerator != "none"
         regions = list(spec.compatibility.regions)
         return DaytonaSandbox(
             config=SandboxConfig(
                 max_lifetime=_SMOKE_TEST_SECONDS,
-                cpu_limit=hints.cpu or None,
-                memory_limit=round(hints.memory_gi * 1024**3) if hints.memory_gi else None,
+                cpu_limit=cpu,
+                memory_limit=round(memory_gi * 1024**3) if memory_gi else None,
                 gpu=daytona_gpu(accelerator.type) if wants_gpu else None,
             ),
             gpu_count=accelerator.count if wants_gpu else 1,

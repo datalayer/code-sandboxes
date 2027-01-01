@@ -59,6 +59,7 @@ __all__ = [
     "KIND",
     "PUBLIC_PACKAGE_INDEX_HOSTS",
     "SIZE_CLASSES",
+    "SIZE_CLASS_MACHINES",
     "SUPPORTED_BUILD_SOURCES",
     "VARIANTS",
     "Accelerator",
@@ -106,6 +107,15 @@ VARIANTS: tuple[str, ...] = ("datalayer", "e2b", "daytona", "modal")
 #: that prices them lives with the services.
 SIZE_CLASSES: tuple[str, ...] = ("small", "medium", "large", "gpu-small", "gpu-large")
 GPU_SIZE_CLASSES: tuple[str, ...] = ("gpu-small", "gpu-large")
+
+#: The CPUs and the memory, in GiB, a CPU size class gives; the services launch
+#: a runtime of the class with the same. A GPU class has none of its own: what
+#: comes with a GPU is its provider's to say.
+SIZE_CLASS_MACHINES: Mapping[str, tuple[float, float]] = {
+    "small": (1, 2),
+    "medium": (4, 8),
+    "large": (8, 16),
+}
 
 BUILD_SOURCES: tuple[str, ...] = (
     "packages",
@@ -321,6 +331,12 @@ class Resources(_Model):
     size_class: str = "small"
     accelerator: Literal["none"] | Accelerator = "none"
     hints: ResourceHints = Field(default_factory=ResourceHints)
+
+    def machine(self) -> tuple[float | None, float | None]:
+        """The CPUs and the memory in GiB asked for: a hint where there is one,
+        and otherwise what the size class gives. `None` leaves it to the provider."""
+        cpu, memory_gi = SIZE_CLASS_MACHINES.get(self.size_class, (None, None))
+        return self.hints.cpu or cpu, self.hints.memory_gi or memory_gi
 
 
 class VariantSet(_Model):

@@ -315,7 +315,8 @@ class FakeSandbox:
         return [call.name for call in self._calls]
 
     def refresh_data(self):
-        return None
+        if self.id not in self._client.sandboxes:
+            raise v2.NotFoundError(f"no such sandbox: {self.id}", status_code=404)
 
     def delete(self, *, timeout=60):
         self.state = "destroyed"
