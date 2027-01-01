@@ -737,7 +737,7 @@ def attest_artifact(
         # the Operator refuses to start what is unsigned. A managed artifact
         # is none of those things — it lives in the owner's own provider
         # account (D-8) and is referenced the way that provider names it: a
-        # Daytona snapshot uuid, an E2B build id, a Modal `im-…`. There is no
+        # Daytona `img_…`, an E2B build id, a Modal `im-…`. There is no
         # digest in a repository to scan or sign, and no Operator starting it.
         #
         # Attesting one anyway is what the first real Daytona build did, and

@@ -8,19 +8,19 @@ Run with:
 
 Auth:
 - create an API key at https://app.daytona.io and export DAYTONA_API_KEY, or
-- export DAYTONA_JWT_TOKEN together with DAYTONA_ORGANIZATION_ID.
+- export DAYTONA_JWT_TOKEN together with DAYTONA_PROJECT_ID.
 
 GPU options:
-- pass `--gpu H100` (or H200/RTX-4090/RTX-5090/RTX-PRO-6000), or
+- pass `--gpu H100` (or RTX-PRO-6000/T4), or
 - set DAYTONA_GPU in the environment.
-- name several — `--gpu H100,H200` — to fall back to the second when the
-  first is unavailable.
-- add `--spot` for preemptible capacity: far cheaper, outside the GPU quota,
-  and reclaimed without warning. The run below says which happened.
+- name several — `--gpu H100,RTX-PRO-6000` — to fall back to the second when
+  the first is unavailable.
 
-Asking for a GPU asks for a machine specification, and Daytona takes one only
-when the sandbox is built from an IMAGE — so a GPU run starts from a Debian
-image rather than from the default snapshot, and takes longer to come up.
+Daytona has no default image for a GPU sandbox, so a GPU run starts from the
+official Python image, and takes longer to come up.
+
+Without a GPU, add `--spot` for preemptible capacity: cheaper, and reclaimed
+without warning. The run below says which happened.
 """
 
 import argparse
@@ -32,7 +32,7 @@ from code_sandboxes import Sandbox, provider_ingress_execution, show_and_run
 def _has_daytona_auth() -> bool:
     if os.environ.get("DAYTONA_API_KEY"):
         return True
-    return bool(os.environ.get("DAYTONA_JWT_TOKEN") and os.environ.get("DAYTONA_ORGANIZATION_ID"))
+    return bool(os.environ.get("DAYTONA_JWT_TOKEN") and os.environ.get("DAYTONA_PROJECT_ID"))
 
 
 def _parse_args() -> argparse.Namespace:
@@ -41,7 +41,7 @@ def _parse_args() -> argparse.Namespace:
         "--gpu",
         default=os.environ.get("DAYTONA_GPU"),
         help=(
-            "Optional GPU (for example: H100, H200, RTX-4090). Several, "
+            "Optional GPU (for example: H100, RTX-PRO-6000, T4). Several, "
             "comma-separated, are an ordered list of preferences Daytona "
             "falls back along."
         ),
@@ -51,8 +51,8 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         default=bool(os.environ.get("DAYTONA_SPOT")),
         help=(
-            "Run on preemptible GPU capacity: far cheaper and outside the GPU "
-            "quota, and reclaimed without warning. Needs --gpu."
+            "Run on preemptible capacity: cheaper, and reclaimed without "
+            "warning. Not with --gpu: Daytona has GPUs on demand only."
         ),
     )
     parser.add_argument(
@@ -83,8 +83,8 @@ if smi:
 """
 
 
-def _verify_gpu(sandbox, provider, gpu: str, *, spot: bool) -> None:
-    """Prove the GPU is there, and say whether spot capacity still holds it."""
+def _verify_gpu(sandbox, gpu: str) -> None:
+    """Prove the GPU is there."""
     probe = show_and_run(sandbox, _gpu_probe_code()).stdout.strip()
     # A GPU run must PROVE the GPU: the driver present, and at least one
     # device listed.
@@ -93,28 +93,21 @@ def _verify_gpu(sandbox, provider, gpu: str, *, spot: bool) -> None:
     if "devices NONE" in probe or "GPU-PROBE: devices" not in probe:
         raise RuntimeError("GPU requested but no device is listed by nvidia-smi.")
     print(f"GPU verified: {gpu} is present.")
-    if spot:
-        # No warning is given before spot capacity is taken back, so the only
-        # way to know is to ask.
-        print("spot: reclaimed at", provider.preempted_at() or "not yet")
 
 
 def main() -> None:
     args = _parse_args()
     if not _has_daytona_auth():
         print("Daytona auth not found.")
-        print("Set DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_ORGANIZATION_ID.")
+        print("Set DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_PROJECT_ID.")
         print("Create a key at https://app.daytona.io.")
         raise SystemExit(1)
 
-    if args.gpu:
-        capacity = "spot (preemptible)" if args.spot else "on-demand"
-        print(f"Launching daytona sandbox with GPU: {args.gpu} on {capacity} capacity")
-    elif args.spot:
-        print("--spot needs --gpu: preemptible capacity is GPU capacity.")
+    if args.gpu and args.spot:
+        print("--spot is for a sandbox without a GPU: Daytona has GPUs on demand only.")
         raise SystemExit(1)
-    else:
-        print("Launching daytona sandbox without GPU.")
+    capacity = "spot (preemptible)" if args.spot else "on-demand"
+    print(f"Launching daytona sandbox with GPU: {args.gpu or 'none'} on {capacity} capacity")
 
     try:
         with (
@@ -147,7 +140,11 @@ def main() -> None:
             print("file round trip:", provider.files.read_bytes("/tmp/hello.bin"))
 
             if args.gpu:
-                _verify_gpu(sandbox, provider, args.gpu, spot=args.spot)
+                _verify_gpu(sandbox, args.gpu)
+            if args.spot:
+                # No warning is given before spot capacity is taken back, so
+                # the only way to know is to ask.
+                print("spot: reclaimed at", provider.preempted_at() or "not yet")
 
             # The error path, demonstrated ON PURPOSE: the run must not die,
             # the failure must come back as a `code_error` on the result. Said

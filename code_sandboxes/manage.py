@@ -43,6 +43,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Any
 
+from .exceptions import SandboxConfigurationError
 from .models import SandboxEnvironment, SandboxInfo, SandboxStatus, normalize_variant
 
 __all__ = [
@@ -706,27 +707,22 @@ class ModalSandboxManager(SandboxManager):
 #: this does not name is one added after this was written: reported as
 #: pending rather than guessed at.
 _DAYTONA_STATES = {
-    "started": SandboxStatus.RUNNING,
+    "queued": SandboxStatus.STARTING,
     "creating": SandboxStatus.STARTING,
     "starting": SandboxStatus.STARTING,
-    "restoring": SandboxStatus.STARTING,
-    "pulling_snapshot": SandboxStatus.STARTING,
-    "building_snapshot": SandboxStatus.STARTING,
-    "pending_build": SandboxStatus.STARTING,
-    "stopping": SandboxStatus.STOPPING,
+    "started": SandboxStatus.RUNNING,
     "pausing": SandboxStatus.STOPPING,
-    "archiving": SandboxStatus.STOPPING,
+    "stopping": SandboxStatus.STOPPING,
     "destroying": SandboxStatus.STOPPING,
+    "paused": SandboxStatus.STOPPED,
     "stopped": SandboxStatus.STOPPED,
-    "archived": SandboxStatus.STOPPED,
     "destroyed": SandboxStatus.TERMINATED,
     "error": SandboxStatus.ERROR,
-    "build_failed": SandboxStatus.ERROR,
 }
 
 
 class DaytonaSandboxManager(SandboxManager):
-    """Sandboxes of a Daytona organization."""
+    """Sandboxes of a Daytona project."""
 
     variant = "daytona"
     capabilities = frozenset({"create", "list", "get", "update", "delete"})
@@ -734,98 +730,129 @@ class DaytonaSandboxManager(SandboxManager):
     def __init__(
         self,
         api_key: str | None = None,
-        api_url: str | None = None,
-        target: str | None = None,
-        **_: Any,
+        jwt_token: str | None = None,
+        project_id: str | None = None,
+        region: str | None = None,
+        **settings: Any,
     ) -> None:
-        self._settings = {"api_key": api_key, "api_url": api_url, "target": target}
+        from .sandboxes.daytona.client import refuse_removed_arguments
 
-    def _client(self) -> Any:
         try:
-            import daytona
-        except ImportError as exc:
-            raise SandboxManagementError(
-                "daytona package is required: pip install code-sandboxes[daytona]"
-            ) from exc
-        given = {key: value for key, value in self._settings.items() if value}
-        return daytona.Daytona(daytona.DaytonaConfig(**given) if given else None)
+            refuse_removed_arguments(settings)
+        except SandboxConfigurationError as exc:
+            raise SandboxManagementError(str(exc)) from exc
+        self._settings = {
+            "api_key": api_key,
+            "jwt_token": jwt_token,
+            "project_id": project_id,
+        }
+        self._region = region
+
+    def _ask(self, question: Any) -> Any:
+        """Ask the v2 client one thing, on a client closed once it has answered."""
+        from .sandboxes.daytona.client import connect, outside_loop
+
+        try:
+            client = connect(**self._settings)
+        except SandboxConfigurationError as exc:
+            raise SandboxManagementError(str(exc)) from exc
+        try:
+            return outside_loop(question, client.v2)
+        finally:
+            client.close()
+
+    @staticmethod
+    def _not_found() -> type[Exception]:
+        from .sandboxes.daytona.client import import_daytona
+
+        return import_daytona().v2.NotFoundError
 
     def _info(self, sandbox: Any) -> SandboxInfo:
-        labels = dict(getattr(sandbox, "labels", None) or {})
-        state = getattr(sandbox, "state", None)
-        state_value = getattr(state, "value", state)
+        labels = dict(sandbox.labels or {})
+        image = sandbox.image
         return SandboxInfo(
             id=sandbox.id,
             variant=self.variant,
-            status=_DAYTONA_STATES.get(str(state_value), SandboxStatus.PENDING),
-            # The name a person gave it, which Daytona carries as a label:
-            # its own `name` is an address and has to stay unique.
-            name=labels.get("name") or getattr(sandbox, "name", None),
+            status=_DAYTONA_STATES.get(sandbox.state, SandboxStatus.PENDING),
+            name=labels.get("name"),
             metadata={
-                "state": state_value,
+                "state": sandbox.state,
                 "labels": labels,
-                "snapshot": getattr(sandbox, "snapshot", None),
-                "target": getattr(sandbox, "target", None),
+                "image": (image.name or image.id) if image is not None else None,
+                "region": sandbox.region,
             },
         )
 
     def list(self) -> list[SandboxInfo]:
-        return [self._info(sandbox) for sandbox in self._client().list()]
+        return self._ask(lambda client: [self._info(sandbox) for sandbox in client.iter(limit=200)])
 
     def get(self, sandbox_id: str) -> SandboxInfo | None:
         try:
-            return self._info(self._client().get(sandbox_id))
-        except Exception:
+            info = self._ask(lambda client: self._info(client.get(sandbox_id)))
+        except SandboxManagementError:
+            raise
+        except self._not_found():
             return None
+        # Daytona keeps the record of a sandbox for a while after deleting it.
+        return None if info.status == SandboxStatus.TERMINATED else info
 
     def delete(self, sandbox_id: str) -> bool:
-        client = self._client()
+        from .sandboxes.daytona.client import STOP_TIMEOUT, import_daytona
+
         try:
-            sandbox = client.get(sandbox_id)
-        except Exception:
+            self._ask(lambda client: client.delete(sandbox_id, timeout=STOP_TIMEOUT))
+        except SandboxManagementError:
+            raise
+        except self._not_found():
             return False
-        client.delete(sandbox)
+        except import_daytona().v2.RequestTimeoutError:
+            # Accepted, and still being destroyed when the wait for it ended.
+            return True
         return True
 
     def update(self, sandbox_id: str, tags: dict[str, str] | None = None, **_: Any) -> SandboxInfo:
         """Set labels on the sandbox — what Daytona changes on a running one."""
         if not tags:
             raise self._unsupported("update without tags=...", "only labels change")
+
+        def label(client: Any) -> SandboxInfo:
+            sandbox = client.get(sandbox_id)
+            # Daytona REPLACES the label set, so what is there is kept and the
+            # tags given are written over it — an update of one tag is not a
+            # deletion of the others.
+            applied = sandbox.set_labels({**dict(sandbox.labels or {}), **tags})
+            info = self._info(sandbox)
+            info.name = applied.get("name")
+            info.metadata["labels"] = dict(applied)
+            return info
+
         try:
-            sandbox = self._client().get(sandbox_id)
-        except Exception as exc:
+            return self._ask(label)
+        except SandboxManagementError:
+            raise
+        except self._not_found() as exc:
             raise SandboxManagementError(f"No daytona sandbox found: {sandbox_id}") from exc
-        # Daytona REPLACES the label set, so what is there is kept and the
-        # tags given are written over it — an update of one tag is not a
-        # deletion of the others.
-        sandbox.set_labels({**(dict(sandbox.labels or {})), **tags})
-        info = self.get(sandbox_id)
-        if info is None:
-            raise SandboxManagementError(f"No daytona sandbox found: {sandbox_id}")
-        return info
 
     def create(self, **kwargs: Any) -> SandboxInfo:
         from .sandboxes.daytona import DaytonaSandbox
 
-        given = {key: value for key, value in self._settings.items() if value}
         environment = self._configure(kwargs)
-        # Preemptible capacity is Daytona's own argument, not a card, so the
-        # base helper cannot set it: `daytona-gpu-spot` differs from
-        # `daytona-gpu` by exactly this and by nothing the config carries.
-        if environment is not None:
-            metadata = environment.metadata or {}
-            if metadata.get("spot"):
-                kwargs.setdefault("spot", True)
-            if environment.gpu_count:
-                kwargs.setdefault("gpu_count", int(environment.gpu_count))
+        if environment is not None and environment.gpu_count:
+            kwargs.setdefault("gpu_count", int(environment.gpu_count))
+        if self._region:
+            kwargs.setdefault("region", self._region)
+        given = {key: value for key, value in self._settings.items() if value}
         # Detached, so it outlives this call: stopping it is `delete`.
         sandbox = DaytonaSandbox(delete_on_stop=False, **given, **kwargs)
         sandbox.start()
         info = sandbox.info
         if info is None:
             raise SandboxManagementError("The sandbox started without an identity.")
+        # Let go of without being stopped; only the client is closed.
+        client, sandbox._daytona = sandbox._daytona, None
         sandbox._sandbox = None
         sandbox._started = False
+        client.close()
         return info
 
 
@@ -1366,8 +1393,8 @@ def get_manager(variant: str, **kwargs: Any) -> SandboxManager:
             the same one.
         **kwargs: Variant-specific connection settings — ``server_url`` /
             ``token`` (jupyter-server, marimo), ``proxy_token`` (google-colab), ``app_name``
-            (modal), ``api_key`` / ``api_url`` / ``target`` (daytona),
-            ``username`` (kaggle), ``token`` / ``run_url`` (datalayer),
+            (modal), ``api_key`` / ``project_id`` / ``region``
+            (daytona), ``username`` (kaggle), ``token`` / ``run_url`` (datalayer),
             ``docker_client`` (docker).
 
     Returns:

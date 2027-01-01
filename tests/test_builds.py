@@ -290,64 +290,95 @@ def test_modal_is_imported_only_when_a_modal_build_is_made(monkeypatch):
         build_artifact(_build("modal"))
 
 
-# --- Daytona: an Image and a snapshot -------------------------------------------------
+# --- Daytona: an image of the project -------------------------------------------------
 
 
 @pytest.fixture
-def fake_daytona(monkeypatch):
-    module = types.ModuleType("daytona")
-    made: list[_FakeImage] = []
-    snapshots: list = []
+def daytona_project(monkeypatch):
+    pytest.importorskip("daytona.v2")
+    from .fake_daytona import fake_daytona
 
-    def debian_slim(version):
-        made.append(_FakeImage(f"debian_slim:{version}"))
-        return made[-1]
-
-    def base(tag):
-        made.append(_FakeImage(tag))
-        return made[-1]
-
-    class Daytona:
-        def __init__(self, config=None):
-            self.snapshot = SimpleNamespace(create=lambda params, **_: snapshots.append(params))
-
-    module.Image = SimpleNamespace(debian_slim=debian_slim, base=base)
-    module.CreateSnapshotParams = lambda **values: SimpleNamespace(**values)
-    module.Daytona = Daytona
-    monkeypatch.setitem(sys.modules, "daytona", module)
-    return SimpleNamespace(images=made, snapshots=snapshots, Daytona=Daytona)
+    return fake_daytona(monkeypatch)
 
 
-def test_daytona_builds_an_image_and_creates_the_snapshot(fake_daytona):
+def test_daytona_builds_the_image_and_waits_for_it(daytona_project):
     artifact = build_artifact(_build("daytona"))
 
     assert artifact.provider == "daytona"
     assert artifact.reference == "python-science-env-contents"
-    (image,) = fake_daytona.images
-    assert image.origin == "debian_slim:3.12"
-    assert image.commands == build_commands(_build("daytona"))
-    assert sum("sha256sum -c" in command for command in image.commands) == 2
-    (snapshot,) = fake_daytona.snapshots
-    assert snapshot.name == "python-science-env-contents"
-    assert snapshot.image is image
+    images = daytona_project.v2.images
+    (image,) = images.images.values()
+    assert (image.name, image.status) == ("python-science-env-contents", "ready")
+    (dockerfile,) = images.dockerfiles
+    assert dockerfile.startswith("FROM python:3.12-slim")
+    assert all(f"RUN {command}\n" in dockerfile for command in build_commands(_build("daytona")))
+    assert dockerfile.count("sha256sum -c") == 2
+    assert daytona_project.closed == 1
 
 
-def test_daytona_takes_the_client_the_snapshot_name_and_the_base_image_it_is_given(fake_daytona):
-    created: list = []
-    client = SimpleNamespace(
-        snapshot=SimpleNamespace(create=lambda params, **_: created.append(params))
-    )
+def test_daytona_takes_the_client_the_name_and_the_base_image_it_is_given(daytona_project):
+    from .fake_daytona import FakeDaytona
+
+    client = FakeDaytona()
 
     artifact = build_artifact(
         _build("daytona", base_image="datalayer/python-science:1"),
-        snapshot_name="science-2026-08",
+        image_name="science-2026-08",
         daytona_client=client,
     )
 
     assert artifact.reference == "science-2026-08"
-    assert fake_daytona.images[0].origin == "datalayer/python-science:1"
-    assert [params.name for params in created] == ["science-2026-08"]
-    assert fake_daytona.snapshots == []
+    assert client.v2.images.dockerfiles[0].startswith("FROM datalayer/python-science:1\n")
+    # The caller's own, so left open, and the only project that was touched.
+    assert client.closed == 0
+    assert daytona_project.configs == []
+
+
+def test_a_daytona_image_that_failed_is_not_an_artifact(daytona_project):
+    daytona_project.v2.images.outcome = {"status": "failed", "error": "checksum did not match"}
+
+    with pytest.raises(SandboxConfigurationError, match="checksum did not match"):
+        build_artifact(_build("daytona"))
+    # Nor is it left in the project, where it would hold its name.
+    assert daytona_project.v2.images.images == {}
+    assert daytona_project.closed == 1
+
+
+def test_a_daytona_image_that_outlasts_its_time_is_deleted(daytona_project):
+    images = daytona_project.v2.images
+    images.errors = {"get": TimeoutError("still building")}
+
+    with pytest.raises(TimeoutError, match="still building"):
+        build_artifact(_build("daytona"))
+    assert images.images == {}
+
+
+def test_a_daytona_image_that_was_there_already_is_neither_waited_for_nor_deleted(
+    daytona_project, monkeypatch
+):
+    images = daytona_project.v2.images
+    submit = images.build
+
+    def answered_with_the_one_there(builder, /, **options):
+        return images.get(submit(builder, **options).id, wait="ready")
+
+    monkeypatch.setattr(images, "build", answered_with_the_one_there)
+    assert build_artifact(_build("daytona")).reference == "python-science-env-contents"
+    assert [call.name for call in images._calls] == ["build", "get"]
+    assert len(images.images) == 1
+
+
+def test_a_daytona_image_that_cannot_be_deleted_does_not_hide_why_it_failed(
+    daytona_project, caplog
+):
+    images = daytona_project.v2.images
+    images.outcome = {"status": "failed", "error": "checksum did not match"}
+    images.errors = {"delete": RuntimeError("forbidden")}
+
+    with pytest.raises(SandboxConfigurationError, match="checksum did not match"):
+        build_artifact(_build("daytona"))
+    assert "img_1: forbidden" in caplog.text
+    assert daytona_project.closed == 1
 
 
 # --- Reading it back from inside a sandbox ----------------------------------------------

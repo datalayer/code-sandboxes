@@ -908,7 +908,7 @@ def contract_markdown(contract: SandboxContract = SANDBOX_CONTRACT_V1) -> str:
         "",
         f"# `{contract.version}`",
         "",
-        "An artifact — an OCI image, an E2B template build, a Daytona snapshot, a Modal image — "
+        "An artifact — an OCI image, an E2B template build, a Daytona image, a Modal image — "
         "is usable as a Code Sandbox on any variant if and only if it satisfies this contract. "
         "Every Environment build ends by checking it, and a launcher refuses an artifact whose "
         "contract version it does not support.",

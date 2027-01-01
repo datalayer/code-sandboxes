@@ -24,6 +24,7 @@ from code_sandboxes.environments.builders import (
     CapabilityReport,
     CapabilitySet,
     CheckResult,
+    ClosingBuilder,
     EnvironmentBuilder,
     ValidationResult,
     builder_contract_violations,
@@ -65,7 +66,7 @@ def artifact(**fields: Any) -> ArtifactReference:
     return ArtifactReference(**values)
 
 
-class FakeBuilder:
+class FakeBuilder(ClosingBuilder):
     """Every operation, answering the least a real builder would."""
 
     variant = "datalayer"
@@ -99,6 +100,13 @@ class FakeBuilder:
 
     def delete(self, reference: ArtifactReference) -> None:
         self.deleted.append(reference)
+
+
+@pytest.mark.parametrize("variant", ["datalayer", "e2b", "daytona", "modal"])
+def test_every_builder_can_be_closed_whatever_it_opened(variant: str) -> None:
+    with get_builder(variant) as builder:
+        assert isinstance(builder, EnvironmentBuilder)
+    builder.close()
 
 
 def test_a_complete_builder_honors_the_interface() -> None:
@@ -360,7 +368,7 @@ class TestLaunchingAnArtifact:
     """One neutral reference, translated into the argument its variant takes (E2-02).
 
     A caller holding an Environment's artifact should not have to know that
-    E2B calls it a template, Daytona a snapshot and Modal an image id.
+    E2B calls it a template, Daytona and Modal an image id.
     """
 
     def an_artifact(self, variant: str, reference: str) -> builders.ArtifactReference:
@@ -375,9 +383,7 @@ class TestLaunchingAnArtifact:
         assert builders.launch_arguments(self.an_artifact("e2b", "dl/geo:bld-1")) == {
             "template": "dl/geo:bld-1"
         }
-        assert builders.launch_arguments(self.an_artifact("daytona", "snap-1")) == {
-            "snapshot": "snap-1"
-        }
+        assert builders.launch_arguments(self.an_artifact("daytona", "img_1")) == {"image": "img_1"}
         assert builders.launch_arguments(self.an_artifact("modal", "im-123")) == {
             "image_id": "im-123"
         }
@@ -430,10 +436,10 @@ class TestLaunchingAnArtifact:
 
         sandbox = Sandbox.create(
             variant="daytona",
-            artifact=self.an_artifact("daytona", "snap-1"),
-            snapshot="snap-chosen",
+            artifact=self.an_artifact("daytona", "img_1"),
+            image="img_chosen",
         )
-        assert sandbox._snapshot == "snap-chosen"
+        assert sandbox._image == "img_chosen"
 
     def test_a_modal_artifact_reaches_its_image_id(self) -> None:
         from code_sandboxes.base import Sandbox

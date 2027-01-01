@@ -4,30 +4,36 @@
 
 """Daytona sandbox implementation.
 
-`Daytona <https://www.daytona.io/docs/>`_ runs code in cloud sandboxes that
-start in well under a second. This variant drives one through its CODE
-INTERPRETER — ``sandbox.code_interpreter`` — and not through
-``sandbox.process.code_run``: the interpreter holds a namespace per context,
-so ``x = 1`` in one call and ``print(x)`` in the next behave the way they do
-in every other variant of this package, while ``code_run`` is a fresh process
-per snippet and would not.
+`Daytona <https://www.daytona.io/docs/>`_ runs code in cloud sandboxes. This
+variant drives one through its INTERPRETER, ``sandbox.interpreter``, and not
+through ``sandbox.process``: the interpreter holds a namespace per context, so
+``x = 1`` in one call and ``print(x)`` in the next behave the way they do in
+every other variant of this package, while a process starts afresh each time.
 
-What the interpreter answers with is stdout, stderr, and the error when the
-code raised — there is no execute_result on the wire. The value of a trailing
-expression is therefore captured here rather than lost (see
-:func:`_capture_trailing_value`). Rich display data — a figure, an HTML repr —
-has no channel at all, and is not reported.
+A run answers once, when it is over, with what it printed, what it displayed,
+the value of its last expression and the error it raised. Output is therefore
+followed on the side for a caller that asked to see it as it comes (see
+:meth:`DaytonaSandbox._run_live`), and a run too short to follow costs no
+request more.
+
+Nothing here can be left behind billing. Daytona v2 has two timers, one on
+idleness and one on the life of the sandbox, and every sandbox is created with
+both (see :meth:`DaytonaSandbox._lifecycle_policy`).
 """
 
 from __future__ import annotations
 
-import ast
 import contextlib
+import contextvars
 import json
 import logging
 import math
-import textwrap
+import posixpath
+import queue
+import threading
 import time
+import uuid
+from collections.abc import Callable
 from typing import Any
 
 from ...base import Sandbox, marks_execution
@@ -45,7 +51,9 @@ from ...contents import (
 )
 from ...exceptions import (
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     SandboxNotStartedError,
     VariableNotFoundError,
 )
@@ -67,120 +75,84 @@ from ...models import (
     SandboxStatus,
     gpu_memory,
 )
+from .client import STOP_TIMEOUT, connect, import_daytona, outside_loop, refuse_removed_arguments
 
 logger = logging.getLogger(__name__)
 
 #: What every sandbox this package creates is labelled with, so the ones it
-#: made can be told from the rest of an organization's.
+#: made can be told from the rest of a project's.
 CREATED_BY_LABEL = "code-sandboxes"
 
-#: The line the capture below writes, and the only line `run_code` takes back
-#: out of the stream. Long and specific on purpose: a line of the code's own
-#: output that began with it would be read as a value and disappear.
-_VALUE_MARKER = "__code_sandboxes_daytona_value__:"
+#: How long a start waits for the sandbox to run, in seconds.
+START_TIMEOUT = 120
 
-#: Names the capture binds inside the sandbox. Prefixed rather than short:
-#: they share a namespace with everything the caller defines.
-_VALUE_VAR = "_code_sandboxes_value"
-_JSON_MOD = "_code_sandboxes_json"
-_SYS_MOD = "_code_sandboxes_sys"
+#: How long the image of a start may take to be made, when it has to be.
+IMAGE_TIMEOUT = 30 * 60
+
+#: How long an image made for a start is kept unused, in seconds. Each start
+#: from it begins the count again.
+IMAGE_RETENTION = 7 * 24 * 3600
+
+#: The idle timeout of a sandbox that asked for none, in seconds.
+DEFAULT_IDLE_TIMEOUT = 15 * 60
+
+#: The shortest idle timeout Daytona keeps, and the longest life it gives.
+MIN_IDLE_TIMEOUT = 60
+MAX_LIFETIME = 24 * 3600
+
+#: The longest a signed preview link lasts, in seconds.
+MAX_PREVIEW_LINK = 7 * 24 * 3600
+
+#: How long a run goes before its output is followed. Most are over by then,
+#: and a run that is over has answered with all of it.
+LIVE_AFTER = 0.25
+
+#: How long a run nobody waits for any more is given to end on its interrupt,
+#: in seconds. Daytona itself gives code that is out of time as long.
+INTERRUPT_TIMEOUT = 15.0
+
+#: The image a GPU sandbox starts from when none is named: Daytona has a
+#: default image for a plain sandbox and none for a GPU one.
+DEFAULT_PYTHON = "3.13"
+
+#: Sets variables for the ONE cell that runs next, and puts back what was there
+#: when that cell is over, whatever it raised. The interpreter takes an
+#: environment when a context is created and none for a run.
+_ENVS_FOR_NEXT_CELL = """
+def _code_sandboxes_envs(values):
+    import os
+    from IPython import get_ipython
+
+    events = get_ipython().events
+    before = {{name: os.environ.get(name) for name in values}}
+    cells = []
+
+    def restore(*_):
+        cells.append(None)
+        if len(cells) < 2:
+            return
+        events.unregister("post_run_cell", restore)
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    events.register("post_run_cell", restore)
+    os.environ.update(values)
 
 
-def _emit_text(expression: str) -> str:
-    """Code writing the string `expression` evaluates to, on one line.
-
-    JSON-encoded, so a value whose text runs over several lines still arrives
-    as ONE line of stdout — which is what makes it separable from what the
-    code itself printed.
-
-    Written through ``sys.stdout`` rather than ``print``, and through modules
-    imported under prefixed names: the code that just ran is free to have
-    rebound ``print``, ``sys`` or ``json`` to anything it likes. The names are
-    dropped again afterwards — the namespace they were bound in is the one the
-    caller goes on working in, and `dir()` should not answer with ours.
-    """
-    return (
-        f"import json as {_JSON_MOD}, sys as {_SYS_MOD}\n"
-        f"{_SYS_MOD}.stdout.write({_VALUE_MARKER!r} + {_JSON_MOD}.dumps({expression}) + '\\n')\n"
-        f"{_SYS_MOD}.stdout.flush()\n"
-        f"del {_JSON_MOD}, {_SYS_MOD}\n"
-    )
-
-
-def _split_marker(line: str) -> tuple[str, str | None]:
-    """The line as the caller should see it, and the value it carried.
-
-    The marker is looked for ANYWHERE in the line, not only at its start. It
-    is written last and nothing puts a newline in front of it, so code that
-    left the stream mid-line — ``sys.stdout.write("x")``, a `print` with
-    ``end=""`` — has the marker land right after its own text. Reading the
-    line whole would have lost the value and shown the marker to the caller.
-    """
-    at = line.find(_VALUE_MARKER)
-    if at < 0:
-        return line, None
-    try:
-        value = json.loads(line[at + len(_VALUE_MARKER) :])
-    except ValueError:
-        return line, None
-    if not isinstance(value, str):
-        return line, None
-    return line[:at], value
-
-
-def _capture_trailing_value(code: str) -> str:
-    """Make the value of a trailing expression readable, or leave the code alone.
-
-    The interpreter of Daytona reports what the code PRINTED; the value of a
-    last expression — the ``2`` of a cell holding ``1 + 1`` — is evaluated and
-    dropped. Every other variant of this package answers with it, and the REPL
-    and the tables that read `ExecutionResult.text` expect it, so it is asked
-    for: the expression is bound to a name and its repr written to stdout
-    behind a marker, which :meth:`DaytonaSandbox.run_code` takes back out.
-
-    What comes BEFORE the expression is passed through untouched, byte for
-    byte, and the expression stays on the line it was written on. That is the
-    point of slicing the source rather than rewriting the tree: a traceback
-    naming line 7 has to still mean line 7 of what the caller submitted.
-    """
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        # Not ours to report: the sandbox raises it, with its own message and
-        # its own position.
-        return code
-    if not tree.body or not isinstance(tree.body[-1], ast.Expr):
-        return code
-    last = tree.body[-1]
-    if any(
-        isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom, ast.Starred))
-        for node in ast.walk(last.value)
-    ):
-        # Binding these to a name means something else, or does not parse at
-        # all. The code runs as written, and answers with its output alone.
-        return code
-
-    lines = code.splitlines(keepends=True)
-    line = lines[last.lineno - 1]
-    # `col_offset` counts the BYTES of the utf-8 line, not its characters.
-    column = len(line.encode()[: last.col_offset].decode(errors="ignore"))
-    start = sum(len(each) for each in lines[: last.lineno - 1]) + column
-    head, expression = code[:start], code[start:]
-    return (
-        f"{head}{_VALUE_VAR} = ({expression})\n"
-        f"if {_VALUE_VAR} is not None:\n"
-        f"{textwrap.indent(_emit_text(f'repr({_VALUE_VAR})'), '    ')}"
-        f"del {_VALUE_VAR}\n"
-    )
+_code_sandboxes_envs({values!r})
+del _code_sandboxes_envs
+"""
 
 
 class _Lines:
     """Whole lines out of a stream that arrives in chunks.
 
-    The interpreter sends stdout as it is written, which cuts wherever the
-    write did — mid-line as readily as at its end. A marker can only be
-    recognised on a complete line, and an `OutputMessage` is a line, so the
-    remainder of a chunk is held until the rest of it turns up.
+    Output is sent as it is written, which cuts wherever the write did, mid-line
+    as readily as at its end. An `OutputMessage` is a line, so the remainder of
+    a chunk is held until the rest of it turns up.
     """
 
     def __init__(self) -> None:
@@ -197,59 +169,59 @@ class _Lines:
         return [rest] if rest else []
 
 
-def _gpu_types(flavors: str, daytona: Any) -> list[Any]:
+class _Output:
+    """One stream of an execution: lines kept, and handed on as they complete."""
+
+    def __init__(self, handler: OutputHandler[OutputMessage] | None, *, error: bool) -> None:
+        self.messages: list[OutputMessage] = []
+        self._handler = handler
+        self._error = error
+        self._lines = _Lines()
+        self._taken = 0
+
+    def feed(self, chunk: str) -> None:
+        self._taken += len(chunk)
+        self._keep(self._lines.feed(chunk))
+
+    def finish(self, text: str) -> None:
+        """Take the rest of `text`, the whole stream, and close the last line."""
+        self.feed(text[self._taken :])
+        self._keep(self._lines.flush())
+
+    def _keep(self, lines: list[str]) -> None:
+        for line in lines:
+            message = OutputMessage(line=line, timestamp=time.time(), error=self._error)
+            self.messages.append(message)
+            if self._handler:
+                self._handler(message)
+
+
+def gpu_types(flavors: str, v2: Any) -> list[str]:
     """The Daytona GPUs named, in the order they are preferred.
 
     One name asks for one GPU; several, comma-separated, ask for the first of
-    them that Daytona can find — `"H100,H200,RTX-4090"` takes an H100 when
-    there is one and an H200 when there is not, rather than failing. That is
-    Daytona's own fallback, and it matters most for spot capacity, where what
-    is free changes minute to minute.
+    them that Daytona can find: `"H100,RTX-PRO-6000"` takes an H100 when there
+    is one and an RTX PRO 6000 when there is not, rather than failing. That is
+    Daytona's own fallback.
 
-    The flavours differ from one provider to the next — a `T4` is Modal's
-    vocabulary, not Daytona's — so a name that means nothing here is said so
-    at once, rather than reaching the API as an invalid enum.
+    The flavours differ from one provider to the next, so a name that means
+    nothing here is said so at once, rather than after a request.
     """
-    offered = [
-        candidate
-        for candidate in daytona.GpuType
-        if not candidate.value.lower().startswith("unknown")
-    ]
-    by_name = {candidate.value.upper(): candidate for candidate in offered}
-    wanted: list[Any] = []
+    offered = [candidate.value for candidate in v2.GpuType]
+    wanted: list[str] = []
     for flavor in flavors.split(","):
-        name = flavor.strip().upper().replace("_", "-")
+        name = flavor.strip().lower().replace("_", "-")
         if not name:
             continue
-        if name not in by_name:
+        if name not in offered:
             raise SandboxConfigurationError(
                 f"Daytona has no GPU called {flavor.strip()!r}. It offers: "
-                + ", ".join(candidate.value for candidate in offered)
+                + ", ".join(each.upper() for each in offered)
                 + "."
             )
-        if by_name[name] not in wanted:
-            wanted.append(by_name[name])
+        if name not in wanted:
+            wanted.append(name)
     return wanted
-
-
-def _asks_for_a_gpu(resources: Any | None) -> bool:
-    """Whether this specification carries a GPU.
-
-    `Resources` sets `gpu` to a count, so "no GPU" arrives as either no
-    specification at all or a count of zero.
-    """
-    return resources is not None and getattr(resources, "gpu", None) not in (None, 0)
-
-
-def _import_daytona() -> Any:
-    try:
-        import daytona
-    except ImportError as exc:
-        raise SandboxConfigurationError(
-            "daytona is required for DaytonaSandbox. Install it with: "
-            "pip install code-sandboxes[daytona]"
-        ) from exc
-    return daytona
 
 
 class DaytonaSandbox(Sandbox):
@@ -258,38 +230,33 @@ class DaytonaSandbox(Sandbox):
     Args:
         config: Optional sandbox configuration.
         api_key: Daytona API key. Read from ``DAYTONA_API_KEY`` when omitted.
-        api_url: Daytona API URL. Read from ``DAYTONA_API_URL`` when omitted,
-            which itself defaults to ``https://app.daytona.io/api``.
-        target: Region the sandbox runs in. ``DAYTONA_TARGET`` when omitted.
-        jwt_token: The other way of authenticating, with ``organization_id``.
-        organization_id: Organization the JWT belongs to.
-        snapshot: Name of the Daytona snapshot to create from. The default
-            snapshot of the organization when omitted.
-        image: A ``daytona.Image`` to create from instead of a snapshot.
-            Resources — cpu, memory, a GPU — can only be asked for of an
-            image, so asking for any of them builds one when none is given.
-        python_version: Python of that image. Daytona's own default when
-            omitted.
+        jwt_token: The other way of authenticating, with ``project_id``. Read
+            from ``DAYTONA_JWT_TOKEN`` when omitted and there is no API key.
+        project_id: Project the JWT acts in. ``DAYTONA_PROJECT_ID`` when
+            omitted. An API key belongs to a project of its own.
+        region: Region the sandbox runs in. The project's own when omitted.
+        image: What to start from: the name or the id of an image the project
+            has, or a ``daytona.v2.ImageBuilder``, whose image is made on the
+            way. Daytona's default image when omitted.
+        python_version: Start from the official Python image of this version
+            instead, such as ``"3.12"``.
         gpu_count: How many GPUs to attach when one is asked for.
-        spot: Whether to run on PREEMPTIBLE GPU capacity. Much cheaper than
-            on-demand and outside the organization's GPU quota, at the price
-            of being reclaimed without warning at any moment — see
-            :meth:`preempted_at`. GPU-only, and Daytona refuses it for a
-            sandbox that asks for none.
+        spot: Whether to run on PREEMPTIBLE capacity: cheaper, and reclaimed
+            without warning at any moment (see :meth:`preempted_at`). Not for
+            a GPU, which Daytona has on demand only.
         delete_on_stop: Whether :meth:`stop` DELETES the sandbox, which is the
-            default and what a ``with`` block should do, or merely stops it —
-            leaving it in the organization, to be started again.
+            default and what a ``with`` block should do, or merely stops it,
+            leaving its disk in the project, to be started again. A GPU
+            sandbox has no stopped state, and is always deleted.
     """
 
     def __init__(
         self,
         config: SandboxConfig | None = None,
         api_key: str | None = None,
-        api_url: str | None = None,
-        target: str | None = None,
         jwt_token: str | None = None,
-        organization_id: str | None = None,
-        snapshot: str | None = None,
+        project_id: str | None = None,
+        region: str | None = None,
         image: Any | None = None,
         python_version: str | None = None,
         gpu_count: int = 1,
@@ -298,13 +265,12 @@ class DaytonaSandbox(Sandbox):
         features: list[str] | None = None,
         **kwargs,
     ):
+        refuse_removed_arguments(kwargs)
         super().__init__(config)
         self._api_key = api_key
-        self._api_url = api_url
-        self._target = target
         self._jwt_token = jwt_token
-        self._organization_id = organization_id
-        self._snapshot = snapshot
+        self._project_id = project_id
+        self._region = region
         self._image = image
         self._python_version = python_version
         self._gpu_count = gpu_count
@@ -317,13 +283,19 @@ class DaytonaSandbox(Sandbox):
         self._daytona: Any | None = None
         self._sandbox: Any | None = None
         #: The Daytona interpreter context standing for each of ours, made on
-        #: first use — creating one is a round trip, and most callers use the
+        #: first use: creating one is a round trip, and most callers use the
         #: default namespace and never need a second.
         self._contexts: dict[str, Any] = {}
         self._execution_count = 0
+        #: The Daytona processes an interrupt was sent to, by id: a run is
+        #: interrupted when its own process is one of them, and not because an
+        #: interrupt was asked for.
+        self._interrupted: set[str] = set()
+        #: Where a relative path starts from, asked for once.
+        self._home: str | None = None
         self._jupyter_endpoint: JupyterServerEndpoint | None = None
         #: Volumes to mount, which Daytona takes only when the sandbox is
-        #: created: `params.volumes=[VolumeMount(...)]`, nothing afterwards.
+        #: created: `volumes=[VolumeMount(...)]`, nothing afterwards.
         self._volume_mounts = CreationTimeMounts()
         self._extra_kwargs = kwargs
 
@@ -389,20 +361,31 @@ class DaytonaSandbox(Sandbox):
             return self._jupyter_endpoint
 
         value = resolved_options(options)
-        response = self._sandbox.process.exec(
-            preparation_command(value), timeout=max(1, math.ceil(value.install_timeout))
+        budget = max(1, math.ceil(value.install_timeout))
+        response = self._reach(
+            self._sandbox.process.run, preparation_command(value), execution_timeout=budget
         )
-        if getattr(response, "exit_code", 0) not in (0, None):
+        if response.reason != "exited" or response.exit_code != 0:
             raise SandboxConfigurationError(
-                "Could not install and start Jupyter Server in the Daytona sandbox: "
-                + str(getattr(response, "result", "unknown error"))
+                "Could not install and start Jupyter Server in the Daytona sandbox "
+                f"({response.reason}, exit code {response.exit_code}): "
+                + (response.stderr or response.stdout or "no output")
             )
-        preview = self._sandbox.get_preview_link(value.port)
+        # A SIGNED link, which carries its own token and is good for as long as
+        # asked: the endpoint is handed to clients that keep it for the life of
+        # the sandbox, and the token of a plain preview link expires before.
+        link = self._reach(
+            self._sandbox.ports.signed_preview_link,
+            value.port,
+            expires_in_seconds=min(self._lifetime(), MAX_PREVIEW_LINK),
+        )
+        url = link.url.rstrip("/")
+        v2 = import_daytona().v2
         self._jupyter_endpoint = JupyterServerEndpoint(
             port=value.port,
-            http_url=preview.url.rstrip("/"),
-            websocket_url=websocket_url(preview.url.rstrip("/")),
-            headers={"X-Daytona-Preview-Token": preview.token},
+            http_url=url,
+            websocket_url=websocket_url(url),
+            headers={v2.PREVIEW_WARNING_SKIP_HEADER: v2.PREVIEW_WARNING_SKIP_HEADER_VALUE},
             query={"token": value.token or ""},
         )
         return self._jupyter_endpoint
@@ -413,20 +396,17 @@ class DaytonaSandbox(Sandbox):
 
         Daytona takes a machine specification per sandbox rather than a
         catalogue of named ones, so what is offered here are the shapes worth
-        naming — a plain sandbox, one with a GPU, and one on the preemptible
-        capacity a GPU can be had cheaply on — and choosing an environment
+        naming, a plain sandbox and one with a GPU, and choosing an environment
         stays what it is everywhere else: choosing between named things.
 
-        The shape is asked for by argument, not by name: `gpu=` and `spot=`.
+        The shape is asked for by argument, not by name: `gpu=`.
 
         `features` is what each environment is known to allow beyond running
-        code. None of these declares `fuse`: a stock Daytona sandbox does not
-        expose `/dev/fuse`, so a local folder cannot be bridged in as a
-        filesystem on any of them — a snapshot built to expose FUSE, with
-        fusepy and the bridge client preinstalled, is what would carry it.
+        code. None of these declares `fuse`, so a local folder cannot be
+        bridged in as a filesystem on any of them.
 
-        `daytona-gpu` is disabled on the platform (2 November 2026): kept,
-        and still startable by name, but no longer offered in the pickers.
+        `daytona-gpu` is disabled on the platform: still startable by name,
+        and not offered in the pickers.
         """
         return [
             SandboxEnvironment(
@@ -448,20 +428,8 @@ class DaytonaSandbox(Sandbox):
                 gpu="H100",
                 gpu_count=1,
                 gpu_memory=gpu_memory("H100"),
-                metadata={"variant": "daytona", "gpu": "H100", "spot": False, "features": []},
+                metadata={"variant": "daytona", "gpu": "H100", "features": []},
                 disabled=True,
-            ),
-            SandboxEnvironment(
-                name="daytona-gpu-spot",
-                title="Daytona GPU (spot)",
-                language="python",
-                owner="daytona",
-                visibility="cloud",
-                burning_rate=0.0,
-                gpu="H100",
-                gpu_count=1,
-                gpu_memory=gpu_memory("H100"),
-                metadata={"variant": "daytona", "gpu": "H100", "spot": True, "features": []},
             ),
         ]
 
@@ -469,169 +437,199 @@ class DaytonaSandbox(Sandbox):
         if self._started:
             return
 
-        daytona = _import_daytona()
-        self._daytona = daytona.Daytona(self._client_config(daytona))
-        self._sandbox = self._daytona.create(self._create_params(daytona))
-        self._volume_mounts.created()
+        # What can be refused without asking Daytona is refused first, before
+        # there is a client, and long before there is a sandbox to take down.
+        v2 = import_daytona().v2
+        arguments = self._create_arguments(v2)
+        gpus = gpu_types(self.config.gpu, v2) if self.config.gpu else []
+        builder = self._builder(v2, gpu=bool(gpus))
 
-        self._default_context = self.create_context("default")
-        self._info = SandboxInfo(
-            id=self._sandbox.id,
+        self._daytona = connect(
+            api_key=self._api_key, jwt_token=self._jwt_token, project_id=self._project_id
+        )
+        try:
+            self._sandbox = outside_loop(self._create, arguments, gpus, builder)
+            self._require_started()
+            self._default_context = self.create_context("default")
+            self._info = self._describe(self._sandbox, gpus)
+        except BaseException:
+            # A sandbox that did not come up is not one to keep, whatever was
+            # asked for the end of one that did: it would hold its place, and
+            # its price, until a timer ended it.
+            self._discard(keep=False)
+            raise
+        self._volume_mounts.created()
+        self._started = True
+
+    def _describe(self, sandbox: Any, gpus: list[str]) -> SandboxInfo:
+        """The record of the sandbox that was just created."""
+        image = sandbox.image
+        return SandboxInfo(
+            id=sandbox.id,
             variant="daytona",
             status=SandboxStatus.RUNNING,
             created_at=time.time(),
             name=self.config.name,
             metadata={
-                "daytona_sandbox_id": self._sandbox.id,
-                "snapshot": getattr(self._sandbox, "snapshot", None),
-                "target": getattr(self._sandbox, "target", None),
-                "spot": bool(getattr(self._sandbox, "spot", self._spot)),
+                "daytona_sandbox_id": sandbox.id,
+                "image": (image.name or image.id) if image is not None else None,
+                "region": sandbox.region or self._region,
+                "spot": self._spot,
             },
+            # What the create answered, or what was asked for where it said
+            # nothing: reading the rest back would be a request every start
+            # makes and few callers look at.
             resources=ResourceConfig(
-                cpu=getattr(self._sandbox, "cpu", None),
-                memory=getattr(self._sandbox, "memory", None),
-                gpu=getattr(self._sandbox, "gpu_type", None),
-                gpu_count=getattr(self._sandbox, "gpu", None) or 1,
+                cpu=sandbox.cpu or self.config.cpu_limit,
+                memory=sandbox.memory_mib or self._memory_mib(),
+                gpu=sandbox.gpu_type or (gpus[0] if gpus else None),
+                gpu_count=sandbox.gpu_count or self._gpu_count,
             ),
             config=self.config,
         )
-        self._started = True
 
-    def _client_config(self, daytona: Any) -> Any | None:
-        """The client settings that were given, and nothing more.
+    def _create(self, arguments: dict[str, Any], gpus: list[str], builder: Any | None) -> Any:
+        """The one request a start makes, or the image and then that request."""
+        client = self._daytona.v2
+        if gpus:
+            arguments = {
+                **{key: value for key, value in arguments.items() if key != "persistent"},
+                # One name goes as one name and several as the ordered list
+                # Daytona falls back along.
+                "gpu_type": gpus[0] if len(gpus) == 1 else gpus,
+                "gpu_count": max(1, self._gpu_count),
+            }
+            image = self._image
+            if builder is not None:
+                # A GPU sandbox starts from an image the project has, so one
+                # described rather than named is made first.
+                made = client.images.build(
+                    builder,
+                    idle_expiry_seconds=IMAGE_RETENTION,
+                    **({"builder_sandbox": {"region": self._region}} if self._region else {}),
+                )
+                made = client.images.get(made.id, wait="ready", timeout=IMAGE_TIMEOUT)
+                if made.status != "ready":
+                    raise SandboxConfigurationError(
+                        f"The image of the Daytona sandbox could not be made: {made.error}"
+                    )
+                image = made.id
+            return client.create_gpu(image, create_timeout_seconds=START_TIMEOUT, **arguments)
+        if self._spot:
+            arguments["spot"] = True
+        if builder is not None:
+            return client.create_from_build(
+                builder,
+                idle_expiry_seconds=IMAGE_RETENTION,
+                build_timeout=IMAGE_TIMEOUT,
+                **arguments,
+            )
+        return client.create(self._image, create_timeout_seconds=START_TIMEOUT, **arguments)
 
-        A field left out is a field the SDK reads from the environment —
-        ``DAYTONA_API_KEY`` and the rest — so passing ``None`` for everything
-        would not be the same as passing nothing.
-        """
-        settings = {
-            "api_key": self._api_key,
-            "api_url": self._api_url,
-            "target": self._target,
-            "jwt_token": self._jwt_token,
-            "organization_id": self._organization_id,
+    def _require_started(self) -> None:
+        """Daytona answers a create whose wait ran out with a sandbox not running yet."""
+        state = self._sandbox.state
+        if state != "started":
+            raise SandboxConnectionError(
+                self._sandbox.id,
+                f"The Daytona sandbox {self._sandbox.id} did not start within "
+                f"{START_TIMEOUT} seconds (it is {state}): "
+                + str(self._sandbox.error or "Daytona gave no reason"),
+            )
+
+    def _create_arguments(self, v2: Any) -> dict[str, Any]:
+        """What to ask Daytona for, whatever the sandbox starts from."""
+        if self._spot and self.config.gpu:
+            raise SandboxConfigurationError(
+                "Daytona has no preemptible GPU: spot=True is for a sandbox without one. "
+                "Leave it out to run on an on-demand GPU."
+            )
+        arguments: dict[str, Any] = {
+            "labels": self._labels(),
+            "lifecycle_policy": self._lifecycle_policy(),
+            "persistent": self._persistent,
+            "wait_seconds": START_TIMEOUT,
+            # Ours alone, so that a start is never answered with the sandbox
+            # of an earlier one.
+            "idempotency_key": str(uuid.uuid4()),
         }
-        given = {key: value for key, value in settings.items() if value}
-        return daytona.DaytonaConfig(**given) if given else None
-
-    def _snapshot_carries_a_gpu(self) -> bool:
-        """Whether the snapshot this sandbox starts from was built with a GPU (E2-17).
-
-        A GPU is baked into a snapshot with its other resources, so a sandbox
-        of one asks for a GPU without saying so, and Daytona refuses it unless
-        it is ephemeral, the same as one asked for with `gpu=`. The snapshot
-        record says: a GPU environment's artifact, launched by its id, reads
-        `gpu` there. One that cannot be read is taken to have none, and
-        Daytona's own refusal then says why.
-        """
-        if self._snapshot is None or self._daytona is None:
-            return False
-        try:
-            snapshot = self._daytona.snapshot.get(self._snapshot)
-        except Exception:
-            return False
-        return bool(getattr(snapshot, "gpu", 0))
-
-    def _create_params(self, daytona: Any) -> Any:  # noqa: C901
-        """What to ask Daytona for, from the configuration of this sandbox.
-
-        Read top to bottom: what it refuses — a snapshot with resources, a
-        snapshot with an image — is the rule, and splitting the refusals
-        across helpers would hide them from the one place a reader looks.
-        """
-        common: dict[str, Any] = {"labels": self._labels()}
+        if self._region:
+            arguments["region"] = self._region
         if self.config.env_vars:
-            common["env_vars"] = dict(self.config.env_vars)
-        if self.config.idle_timeout:
-            common["auto_stop_interval"] = max(1, round(self.config.idle_timeout / 60))
-        if self.config.max_lifetime:
-            common["ttl_minutes"] = max(1, round(self.config.max_lifetime / 60))
-        common.update(self._network_params())
+            arguments["env"] = dict(self.config.env_vars)
+        network_policy = self._network_policy()
+        if network_policy:
+            arguments["network_policy"] = network_policy
+        resources = self._resources(v2)
+        if resources is not None:
+            arguments["resources"] = resources
         if self._volume_mounts.requested:
             # One mount per path, in the order they were asked for: the
             # record is keyed by path, so asking twice cannot mount twice.
-            common["volumes"] = [
-                daytona.VolumeMount(volume_id=volume_id, mount_path=mount_path)
+            arguments["volumes"] = [
+                v2.VolumeMount(volume_id=volume_id, mount_path=mount_path)
                 for mount_path, volume_id in self._volume_mounts.requested.items()
             ]
+        return arguments
 
-        resources = self._resources(daytona)
-        if _asks_for_a_gpu(resources) or self._snapshot_carries_a_gpu():
-            # Daytona will not create a GPU sandbox that outlives its stop:
-            # "GPU sandboxes must be ephemeral; set autoDeleteInterval to 0".
-            # It is a property of asking for a GPU at all, not of asking for
-            # preemptible capacity — which is where this used to live, so an
-            # on-demand `gpu=` was refused by the API on creation.
-            common["auto_delete_interval"] = 0
-        if self._spot:
-            common.update(self._spot_params(resources))
-        if self._snapshot is not None:
-            # A snapshot carries the machine it was created for — Daytona bakes
-            # CPU, memory, disk and GPU into it, and it is region-scoped — so
-            # asking for resources beside one asks for two different machines.
-            # This used to take the image branch instead: the sandbox came up
-            # from a Debian image with the resources asked for, running none of
-            # the content the snapshot held, and nothing said so (PLAN_ENV.md
-            # correction 13, E2-02). A resource change is a new snapshot.
-            if resources is not None:
-                raise SandboxConfigurationError(
-                    "A Daytona snapshot carries its own CPU, memory, disk and GPU, so "
-                    "cpu=, memory= and gpu= cannot be passed with snapshot=: the sandbox "
-                    "would have come up from a plain image instead, with none of the "
-                    "snapshot's content. Create a snapshot for the machine you want, or "
-                    "pass image= with the resources."
-                )
-            if self._image is not None:
-                raise SandboxConfigurationError(
-                    "snapshot= and image= are two different things to start from; pass one. "
-                    "A snapshot is what an Environment build records for this variant."
-                )
-        if self._image is not None or resources is not None:
-            image = self._image
-            if image is None:
-                image = (
-                    daytona.Image.debian_slim(self._python_version)
-                    if self._python_version
-                    else daytona.Image.debian_slim()
-                )
-            return daytona.CreateSandboxFromImageParams(image=image, resources=resources, **common)
-        # No snapshot named and nothing asked for: Daytona's own default, which
-        # is what `snapshot=None` means to it.
-        return daytona.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **common)
+    def _builder(self, v2: Any, *, gpu: bool) -> Any | None:
+        """The image to make on the way, or `None` when one is named already."""
+        image = self._image
+        if image is not None and self._python_version:
+            raise SandboxConfigurationError(
+                "image= and python_version= are two different things to start from; pass one."
+            )
+        if isinstance(image, v2.ImageBuilder):
+            return image
+        if image is not None and not isinstance(image, str):
+            raise SandboxConfigurationError(
+                "image= is the name or the id of a Daytona image, or a "
+                f"daytona.v2.ImageBuilder, and this is a {type(image).__name__}."
+            )
+        if image is None and (self._python_version or gpu):
+            # Imported as it is, with no step of ours over it: an import is
+            # quicker than a build, and it runs in any region.
+            version = self._python_version or DEFAULT_PYTHON
+            return v2.ImageBuilder.from_registry(f"python:{version}-slim-bookworm")
+        return None
 
-    def _spot_params(self, resources: Any | None) -> dict[str, Any]:
-        """What asking for preemptible capacity commits the sandbox to.
+    @property
+    def _persistent(self) -> bool:
+        """Whether the disk outlives a stop, which is what being stopped needs."""
+        return not self._delete_on_stop and not self.config.gpu
 
-        Spot is GPU-only — Daytona refuses it for a sandbox that asks for no
-        GPU — and it is built from an IMAGE rather than from a snapshot. Both
-        are said here rather than left to come back as an API error a caller
-        cannot act on. Being ephemeral is asked for alongside the GPU itself,
-        in `_create_params`, since Daytona requires it of every GPU sandbox
-        and not only of the preemptible ones.
+    def _lifetime(self) -> int:
+        """How long the sandbox may live, in seconds."""
+        seconds = self.config.max_lifetime
+        if not seconds or seconds < 0 or seconds > MAX_LIFETIME:
+            raise SandboxConfigurationError(
+                f"max_lifetime={seconds!r}: Daytona ends every sandbox, after "
+                f"{MAX_LIFETIME} seconds at the latest. Ask for that many or fewer."
+            )
+        return max(1, math.ceil(seconds))
+
+    def _lifecycle_policy(self) -> dict[str, Any]:
+        """The two timers that end this sandbox when nobody else does.
+
+        The life of a sandbox always ends in its deletion, and that timer runs
+        in any state, so one that was merely stopped is deleted too. Idleness
+        deletes it as well, except where it was asked to be kept: then it is
+        stopped, which is what :meth:`stop` does to it.
         """
-        if not _asks_for_a_gpu(resources):
-            raise SandboxConfigurationError(
-                "spot=True asks for preemptible GPU capacity, so it needs a "
-                "GPU: pass gpu=... (for example gpu='H100', or "
-                "gpu='H100,H200' to fall back to the second when the first "
-                "is unavailable)."
-            )
-        if self._snapshot is not None:
-            raise SandboxConfigurationError(
-                "spot=True builds from an image, which is what carries a "
-                "machine specification; snapshot= cannot be used with it. "
-                "Pass image=, or leave both out for a Debian image."
-            )
-        return {"spot": True}
+        idle = self.config.idle_timeout or DEFAULT_IDLE_TIMEOUT
+        return {
+            "timeout_seconds": self._lifetime(),
+            "on_timeout": "delete",
+            "idle_expiry_seconds": max(MIN_IDLE_TIMEOUT, math.ceil(idle)),
+            "on_idle_timeout": "stop" if self._persistent else "delete",
+        }
 
     def _labels(self) -> dict[str, str]:
         """The metadata the sandbox carries in Daytona.
 
-        The NAME of the sandbox goes here rather than into Daytona's own
-        ``name``: that one is unique within an organization and is how a
-        sandbox is addressed, so a second sandbox asking for a name already
-        taken is a conflict rather than a second sandbox. Ours are generated,
-        and a caller is free to repeat one.
+        The NAME of the sandbox goes here, which is where Daytona reads one
+        from. It is not passed as ``name=``: that makes a create answer with
+        the sandbox already called so, and a caller is free to repeat a name.
         """
         labels = {"created-by": CREATED_BY_LABEL}
         if self.config.name:
@@ -639,11 +637,11 @@ class DaytonaSandbox(Sandbox):
         labels.update(self._tags)
         return labels
 
-    def _network_params(self) -> dict[str, Any]:
+    def _network_policy(self) -> dict[str, Any] | None:
         """What the network policy of the configuration means to Daytona."""
         policy = self.config.network_policy
         if policy == "none":
-            return {"network_block_all": True}
+            return {"block_all": True}
         if policy == "allowlist":
             if not self.config.allowed_hosts:
                 raise SandboxConfigurationError(
@@ -651,63 +649,75 @@ class DaytonaSandbox(Sandbox):
                     "allowed nothing is a sandbox with no network at all, which "
                     "is network_policy='none'."
                 )
-            return {"domain_allow_list": ",".join(self.config.allowed_hosts)}
-        return {}
+            return {"allow_domains": list(self.config.allowed_hosts)}
+        return None
 
-    def _resources(self, daytona: Any) -> Any | None:
-        """The machine asked for, or nothing when the defaults will do."""
-        # Whole units here, and never zero: a fraction of a core or of a
-        # GiB is still a request, and rounding it away asks for a machine
-        # with none of that resource rather than for one with the default.
-        cpu = max(1, math.ceil(self.config.cpu_limit)) if self.config.cpu_limit else None
-        memory = None
-        if self.config.memory_limit:
-            memory = max(1, math.ceil(self.config.memory_limit / 1024**3))
-        gpu_types = _gpu_types(self.config.gpu, daytona) if self.config.gpu else []
-        if cpu is None and memory is None and not gpu_types:
+    def _memory_mib(self) -> int | None:
+        if not self.config.memory_limit:
             return None
-        return daytona.Resources(
-            cpu=cpu,
-            memory=memory,
-            gpu=max(1, self._gpu_count) if gpu_types else None,
-            # One name goes as one name and several as the ordered list
-            # Daytona falls back along; a list of one would work too, but the
-            # simple case should read like the simple case in the request.
-            gpu_type=gpu_types[0] if len(gpu_types) == 1 else (gpu_types or None),
-        )
+        return max(1, math.ceil(self.config.memory_limit / 1024**2))
+
+    def _resources(self, v2: Any) -> Any | None:
+        """The machine asked for, or nothing when the defaults will do.
+
+        Both what is reserved and what may be reached: the configuration names
+        a LIMIT, and a request alone would let the sandbox grow past it.
+        """
+        # Half a core is the step Daytona counts in.
+        cpu = math.ceil(self.config.cpu_limit * 2) / 2 if self.config.cpu_limit else None
+        memory = self._memory_mib()
+        if cpu is None and memory is None:
+            return None
+        return v2.Resources(cpu=cpu, cpu_max=cpu, memory_mib=memory, memory_max_mib=memory)
 
     def stop(self) -> None:
-        # Guarded on the resource itself, not `_started` (found in review):
-        # `start()` creates the remote sandbox well before it marks itself
-        # started, so a failure in between — `create_context`, building
-        # `SandboxInfo` — would otherwise leave a real, running sandbox that
-        # `stop()` skips entirely and this object can never clean up again.
         if self._sandbox is None:
             return
-        try:
-            if self._delete_on_stop:
-                self._sandbox.delete()
-            else:
-                self._sandbox.stop()
-        except Exception:
-            logger.debug("Ignoring error while stopping the Daytona sandbox", exc_info=True)
-        self._sandbox = None
-        self._daytona = None
+        self._discard(keep=self._persistent)
         self._jupyter_endpoint = None
         self._contexts.clear()
+        self._interrupted.clear()
+        self._home = None
         self._volume_mounts.stopped()
         self._started = False
         if self._info:
             self._info.status = SandboxStatus.STOPPED
+
+    def _discard(self, *, keep: bool) -> None:
+        """End the remote sandbox, if there is one, and let go of the client.
+
+        To `keep` it is to stop it, its disk left in the project; otherwise it
+        is deleted.
+        """
+        sandbox, self._sandbox = self._sandbox, None
+        client, self._daytona = self._daytona, None
+        if sandbox is not None:
+            end = sandbox.stop if keep else sandbox.delete
+            try:
+                outside_loop(end, timeout=STOP_TIMEOUT)
+            except Exception as error:
+                # The request is accepted before the wait, so running out of
+                # time is not a failure to stop; anything else may be, and the
+                # timers of the sandbox then end it.
+                v2 = import_daytona().v2
+                if isinstance(error, (v2.RequestTimeoutError, v2.NotFoundError)):
+                    logger.debug("Daytona is ending, or has ended, the sandbox %s", sandbox.id)
+                else:
+                    logger.warning(
+                        "Could not end the Daytona sandbox %s, which its timeouts will: %s",
+                        sandbox.id,
+                        error,
+                    )
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
 
     def preempted_at(self) -> str | None:
         """When this spot sandbox was reclaimed, or `None` while it still runs.
 
         Daytona takes preemptible capacity back without warning — no signal,
         no webhook — so the only way to know is to ask, which this does
-        freshly rather than from the record the sandbox was made with. A
-        reclaimed sandbox stays retrievable for 24 hours, which is long
-        enough to find out what became of it.
+        freshly rather than from the record the sandbox was made with.
 
         Always `None` for a sandbox that is not on spot capacity: there is
         nothing that would reclaim it.
@@ -717,15 +727,15 @@ class DaytonaSandbox(Sandbox):
         with contextlib.suppress(Exception):
             # A sandbox that has just gone away cannot always be asked; the
             # answer then is whatever was last known, which is honest.
-            self._sandbox.refresh_data()
-        evicted = getattr(self._sandbox, "spot_evicted_at", None)
+            outside_loop(self._sandbox.refresh_data)
+        evicted = self._sandbox.spot_evicted_at
         return str(evicted) if evicted else None
 
     def _failure_reason(self, error: Exception) -> str:
         """Why the execution did not happen, named as closely as it can be.
 
         A reclaimed spot sandbox fails the way a dropped connection does, and
-        a caller reading "the websocket closed" has no way to tell that it was
+        a caller reading "the connection closed" has no way to tell that it was
         outbid rather than broken. Asking costs a round trip, so it is only
         asked of a sandbox that could have been reclaimed at all.
         """
@@ -740,20 +750,185 @@ class DaytonaSandbox(Sandbox):
                 )
         return f"Failed to execute code on Daytona: {error}"
 
+    def _reach(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Ask something of the sandbox, and say so when there is none any more."""
+        try:
+            return outside_loop(call, *args, **kwargs)
+        except Exception as error:
+            self._raise_if_gone(error)
+            raise
+
+    def _raise_if_gone(self, error: Exception) -> None:
+        """Raise `SandboxNotFoundError` when Daytona has ended this sandbox.
+
+        Its timers end a sandbox whoever still holds it, and no retry helps
+        then: a new one has to be started. What a call on it is answered could
+        also be said of a context or a file, so the sandbox itself is asked
+        for, and only after an answer that may mean it.
+        """
+        v2 = import_daytona().v2
+        sandbox = self._sandbox
+        if sandbox is None or not isinstance(
+            error, (v2.NotFoundError, v2.GoneError, v2.SandboxNotRunningError)
+        ):
+            return
+        if isinstance(error, (v2.SessionNotFoundError, v2.SessionEndedError, v2.FileNotFoundError)):
+            return
+        try:
+            outside_loop(sandbox.refresh_data)
+            ended = sandbox.state in ("destroying", "destroyed")
+        except v2.NotFoundError:
+            ended = True
+        except Exception:
+            logger.debug("Could not ask for the sandbox %s", sandbox.id, exc_info=True)
+            return
+        if not ended:
+            return
+        evicted = (
+            f" It was spot capacity, reclaimed at {at}." if (at := sandbox.spot_evicted_at) else ""
+        )
+        raise SandboxNotFoundError(
+            sandbox.id,
+            f"Daytona has ended the sandbox {sandbox.id}: it was deleted, or reached its idle "
+            f"timeout or the end of its life.{evicted} Start a new one.",
+        ) from error
+
     def _interpreter_context(self, context: Context | None) -> Any | None:
         """The Daytona context one of ours stands for, made on first use.
 
-        ``None`` — and the default context, which is the same namespace —
-        is the shared one of the sandbox. Anything else is a context Daytona
-        keeps apart, so :meth:`create_context` really does isolate.
+        ``None``, and the default context, which is the same namespace, is the
+        shared one of the sandbox. Anything else is a context Daytona keeps
+        apart, so :meth:`create_context` really does isolate.
         """
         if context is None or context.id == "default":
             return None
         existing = self._contexts.get(context.id)
         if existing is None:
-            existing = self._sandbox.code_interpreter.create_context(cwd=context.cwd)
+            existing = self._sandbox.interpreter.create_context(language="python", cwd=context.cwd)
             self._contexts[context.id] = existing
         return existing
+
+    def _run(
+        self, code: str, context: Context | None, envs: dict[str, str] | None, seconds: float
+    ) -> Any:
+        """Run `code` in the interpreter, and wait for its answer."""
+        remote = self._interpreter_context(context)
+        where: dict[str, Any] = {"language": "python"} if remote is None else {"context": remote}
+        if envs:
+            prepared = self._sandbox.interpreter.run(
+                _ENVS_FOR_NEXT_CELL.format(values=dict(envs)), timeout=seconds, **where
+            )
+            if prepared.error is not None or prepared.process.reason != "exited":
+                raise SandboxExecutionError(
+                    "DaytonaError",
+                    "the environment variables of the run could not be set: "
+                    + str(prepared.error or prepared.process.reason),
+                )
+        return self._sandbox.interpreter.run(code, timeout=seconds, **where)
+
+    def _process_of(self, code: str) -> Any | None:
+        """The process of the execution of `code`; `None` while it runs nowhere."""
+        processes = self._sandbox.process
+        running = [
+            process
+            for process in processes.list(state="running", kind="code").items
+            if process.code == code
+        ]
+        if not running:
+            return None
+        return processes.connect(max(running, key=lambda process: process.created_at).id)
+
+    def _run_live(  # noqa: C901
+        self, run: Callable[[], Any], code: str, take: Callable[[Any], None]
+    ) -> Any:
+        """Wait for a run, handing its output to `take` while it lasts.
+
+        The run answers at its end, so it waits on a thread of its own while
+        another follows its output, and what either has to say comes through
+        one queue. The callbacks are made from here, in the caller's thread.
+        What was not followed in time is in the answer, which is why nothing
+        waits for the follower, and why one that fails costs nothing but the
+        early look.
+
+        A callback that raises, or a Ctrl-C here, ends the run as well: nobody
+        is left to take its answer, and it would go on beside the next one.
+        """
+        said: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
+        over = threading.Event()
+        followed: list[Any] = []
+
+        def execute() -> None:
+            try:
+                said.put(("reply", run()))
+            except BaseException as error:
+                said.put(("error", error))
+            finally:
+                over.set()
+
+        def follow() -> None:
+            # The run may still be on its way to the interpreter, which a first
+            # one waits for: looked for again, less and less often.
+            process, pause = None, LIVE_AFTER
+            try:
+                while process is None:
+                    if over.wait(pause):
+                        return
+                    process, pause = self._process_of(code), pause * 2
+                followed.append(process)
+                for event in process.stream_logs():
+                    if over.is_set():
+                        return
+                    if event.type == "log":
+                        said.put(("frame", event.frame))
+            except Exception:
+                logger.debug("The output of a Daytona run was not followed", exc_info=True)
+
+        for work in (execute, follow):
+            threading.Thread(
+                target=contextvars.copy_context().run,
+                args=(work,),
+                name=f"daytona-{work.__name__}",
+                daemon=True,
+            ).start()
+        try:
+            while (answer := said.get())[0] == "frame":
+                take(answer[1])
+        except BaseException:
+            self._end_run(code, followed, over)
+            raise
+        kind, value = answer
+        if kind == "error":
+            raise value
+        return value
+
+    def _end_run(self, code: str, followed: list[Any], over: threading.Event) -> None:
+        """Interrupt the run of `code`, and wait for it to be `over`.
+
+        That run alone, and once: its variables are kept, and so is whatever
+        runs in another context. It may still be on its way to the
+        interpreter, and is then interrupted when it gets there.
+        """
+        deadline = time.monotonic() + INTERRUPT_TIMEOUT
+        sent, pause = False, 0.0
+        while not over.wait(pause):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "A Daytona run did not end within %g seconds of its interrupt, and may "
+                    "still be running in the sandbox %s",
+                    INTERRUPT_TIMEOUT,
+                    self.sandbox_id,
+                )
+                return
+            pause = LIVE_AFTER
+            if sent:
+                continue
+            try:
+                process = followed[0] if followed else outside_loop(self._process_of, code)
+                if process is not None:
+                    outside_loop(process.kill, signal="INT")
+                    sent = True
+            except Exception:
+                logger.debug("Could not interrupt a Daytona run yet", exc_info=True)
 
     @marks_execution
     def run_code(  # noqa: C901
@@ -775,115 +950,152 @@ class DaytonaSandbox(Sandbox):
 
         started_at = time.time()
         self._execution_count += 1
+        stdout = _Output(on_stdout, error=False)
+        stderr = _Output(on_stderr, error=True)
+        # Daytona reads 0 as "no limit", and so does this package.
+        seconds = max(0.0, timeout if timeout is not None else self.config.timeout)
 
-        values: list[str] = []
-        stdout_messages: list[OutputMessage] = []
-        stderr_messages: list[OutputMessage] = []
-        stdout_lines, stderr_lines = _Lines(), _Lines()
+        def run() -> Any:
+            return self._run(code, context, envs, seconds)
 
-        def take_stdout(line: str) -> None:
-            # The marker is OURS: the caller never sees it, neither streamed
-            # nor in the logs it reads afterwards. What shared its line does
-            # reach them — that part is the code's own output.
-            text, value = _split_marker(line)
-            if value is not None:
-                values.append(value)
-                if not text:
-                    return
-            message = OutputMessage(line=text, timestamp=time.time(), error=False)
-            stdout_messages.append(message)
-            if on_stdout:
-                on_stdout(message)
+        def take(frame: Any) -> None:
+            (stderr if frame.channel == "stderr" else stdout).feed(frame.data)
 
-        def take_stderr(line: str) -> None:
-            message = OutputMessage(line=line, timestamp=time.time(), error=True)
-            stderr_messages.append(message)
-            if on_stderr:
-                on_stderr(message)
-
-        def feed_stdout(chunk: Any) -> None:
-            for line in stdout_lines.feed(chunk.output):
-                take_stdout(line)
-
-        def feed_stderr(chunk: Any) -> None:
-            for line in stderr_lines.feed(chunk.output):
-                take_stderr(line)
-
-        seconds = timeout if timeout is not None else self.config.timeout
-        try:
-            reply = self._sandbox.code_interpreter.run_code(
-                _capture_trailing_value(code),
-                context=self._interpreter_context(context),
-                on_stdout=feed_stdout,
-                on_stderr=feed_stderr,
-                envs=envs,
-                # Daytona counts in whole seconds, and reads 0 as "no limit".
-                timeout=max(0, math.ceil(seconds)),
-            )
-        except Exception as error:
+        def answer(**values: Any) -> ExecutionResult:
             return ExecutionResult(
-                execution_ok=False,
-                execution_error=self._failure_reason(error),
+                logs=Logs(stdout=stdout.messages, stderr=stderr.messages),
+                context_id=context.id if context else "default",
                 started_at=started_at,
                 completed_at=time.time(),
-                context_id=context.id if context else "default",
+                **values,
             )
 
-        for line in stdout_lines.flush():
-            take_stdout(line)
-        for line in stderr_lines.flush():
-            take_stderr(line)
+        try:
+            if on_stdout or on_stderr:
+                reply = self._run_live(run, code, take)
+            else:
+                reply = outside_loop(run)
+            stdout.finish(reply.logs.stdout)
+            stderr.finish(reply.logs.stderr)
+        except Exception as error:
+            self._raise_if_gone(error)
+            self._forget_ended_context(context, error)
+            return answer(execution_ok=False, execution_error=self._failure_reason(error))
 
-        results: list[Result] = []
-        for text in values:
-            value = Result(data={"text/plain": text}, is_main_result=True)
-            results.append(value)
-            if on_result:
-                on_result(value)
+        interrupted = reply.process.process_id in self._interrupted
+        self._interrupted.discard(reply.process.process_id)
+        failure = self._unfinished(reply, seconds, time.time() - started_at, interrupted)
+        if failure is not None:
+            return answer(execution_ok=False, execution_error=failure, interrupted=interrupted)
+
+        results = [
+            Result(data=dict(output.data), is_main_result=output.is_main_result)
+            for output in reply.results
+        ]
+        if on_result:
+            for result in results:
+                on_result(result)
 
         code_error: CodeError | None = None
         if reply.error is not None:
             code_error = CodeError(
                 name=reply.error.name or "Error",
                 value=reply.error.value or "",
-                traceback=reply.error.traceback or "",
+                traceback="\n".join(reply.error.traceback),
             )
             if on_error:
                 on_error(code_error)
 
-        return ExecutionResult(
+        return answer(
             results=results,
-            logs=Logs(stdout=stdout_messages, stderr=stderr_messages),
             execution_ok=True,
             code_error=code_error,
             execution_count=self._execution_count,
-            context_id=context.id if context else "default",
-            started_at=started_at,
-            completed_at=time.time(),
+            interrupted=interrupted,
         )
 
+    @staticmethod
+    def _unfinished(reply: Any, seconds: float, elapsed: float, interrupted: bool) -> str | None:
+        """Why a run that answered did not run to its end, or `None` when it did.
+
+        Code that RAISED did run, and its error is the answer. Running out of
+        time reads the same when the code ends on the interrupt Daytona sends
+        it, a `KeyboardInterrupt`, so the clock tells the two apart. Code we
+        `interrupted` before it reached the interpreter ends on the signal
+        itself, which is what was asked for.
+        """
+        ended = reply.process
+        cut_short = reply.error is not None and reply.error.name == "KeyboardInterrupt"
+        if ended.reason == "timed_out" or (cut_short and 0 < seconds <= elapsed):
+            return f"Execution timed out after {seconds:g} seconds"
+        if ended.reason == "exited" or reply.error is not None:
+            return None
+        if interrupted and ended.reason == "signaled" and ended.signal == "INT":
+            return None
+        detail = f" by {ended.signal}" if ended.signal else ""
+        return (
+            f"The Daytona interpreter did not finish the execution: it was {ended.reason}{detail}"
+        )
+
+    def _forget_ended_context(self, context: Context | None, error: Exception) -> None:
+        """Drop a context Daytona has ended, so that the next run makes another.
+
+        The run that met it still fails: its variables are gone, and only the
+        caller knows what they were.
+        """
+        v2 = import_daytona().v2
+        if context is not None and isinstance(
+            error, (v2.SessionEndedError, v2.SessionNotFoundError)
+        ):
+            self._contexts.pop(context.id, None)
+
     def _do_interrupt(self) -> bool:
-        """Daytona's interpreter takes no interrupt; a timeout is the only stop."""
-        return False
+        """Interrupt what the interpreter is running, which keeps its variables."""
+        sandbox = self._sandbox
+        if sandbox is None:
+            return False
+        delivered = False
+        try:
+            running = outside_loop(sandbox.process.list, state="running", kind="code").items
+        except Exception:
+            logger.warning("Could not interrupt the Daytona sandbox", exc_info=True)
+            return False
+        for process in running:
+            # Said before it is sent: the run may be over, and read this,
+            # before Daytona has answered the signal.
+            self._interrupted.add(process.id)
+            try:
+                outside_loop(sandbox.process.connect(process.id).kill, signal="INT")
+                delivered = True
+            except Exception:
+                self._interrupted.discard(process.id)
+                logger.warning("Could not interrupt a Daytona run", exc_info=True)
+        return delivered
 
     def _get_internal_variable(self, name: str, context: Context | None = None) -> Any:
         """The value of a variable, carried back as JSON.
 
         A Daytona sandbox is a machine of its own: what comes back is what can
         be encoded, and anything that cannot arrives as its repr rather than
-        raising — a partial answer being more use than none for the reading
+        raising, a partial answer being more use than none for the reading
         this serves, which is `commands.run` and the filesystem.
         """
         if not self._started or self._sandbox is None:
             raise SandboxNotStartedError()
+        # One expression, through `__import__`: nothing is bound in the
+        # namespace the caller goes on working in.
         execution = self.run_code(
-            _emit_text(f"{_JSON_MOD}.dumps({name}, default=repr)"), context=context
+            '__import__("builtins").print('
+            f'__import__("json").dumps({name}, default=__import__("builtins").repr))',
+            context=context,
         )
         if not execution.execution_ok:
-            raise SandboxExecutionError(execution.execution_error or "Sandbox execution failed")
-        if execution.code_error is not None or execution.text is None:
+            raise SandboxExecutionError(
+                "DaytonaError", execution.execution_error or "Sandbox execution failed"
+            )
+        if execution.code_error is not None or not execution.logs.stdout:
             raise VariableNotFoundError(name)
-        return json.loads(execution.text)
+        return json.loads(execution.logs.stdout[-1].line)
 
     def _set_internal_variable(self, name: str, value: Any, context: Context | None = None) -> None:
         if not self._started or self._sandbox is None:
@@ -897,15 +1109,32 @@ class DaytonaSandbox(Sandbox):
                 "sandbox with run_code instead."
             ) from error
         execution = self.run_code(
-            f"import json as {_JSON_MOD}\n"
-            f"{name} = {_JSON_MOD}.loads({payload!r})\n"
-            f"del {_JSON_MOD}\n",
-            context=context,
+            f'{name} = __import__("json").loads({payload!r})', context=context
         )
         if not execution.execution_ok:
-            raise SandboxExecutionError(execution.execution_error or "Sandbox execution failed")
+            raise SandboxExecutionError(
+                "DaytonaError", execution.execution_error or "Sandbox execution failed"
+            )
         if execution.code_error is not None:
-            raise SandboxExecutionError(str(execution.code_error))
+            raise SandboxExecutionError(execution.code_error.name, execution.code_error.value)
+
+    def _absolute(self, path: str) -> str:
+        """`path` from the working directory of the sandbox, asked for once.
+
+        Daytona's filesystem takes absolute paths only. An absolute one, which
+        is what most callers give, asks nothing.
+        """
+        if posixpath.isabs(path):
+            return path
+        if self._home is None:
+            answer = self._reach(self._sandbox.process.run, "pwd")
+            if answer.exit_code != 0:
+                raise SandboxExecutionError(
+                    "DaytonaError",
+                    f"The working directory of the sandbox could not be read: {answer.stderr}",
+                )
+            self._home = answer.stdout.strip()
+        return posixpath.normpath(posixpath.join(self._home, path))
 
     def _write_file(self, path: str, content: bytes) -> None:
         """Straight to the filesystem of the sandbox, not through the code.
@@ -917,16 +1146,15 @@ class DaytonaSandbox(Sandbox):
         """
         if not self._started or self._sandbox is None:
             raise SandboxNotStartedError()
-        self._sandbox.fs.upload_file(content, path)
+        self._reach(self._sandbox.fs.write_bytes, self._absolute(path), content)
 
     def _read_file(self, path: str) -> bytes:
         if not self._started or self._sandbox is None:
             raise SandboxNotStartedError()
-        content = self._sandbox.fs.download_file(path)
-        if content is None:
-            # A file that is not there raises out of the SDK, so this is the
-            # other case: an answer carrying neither content nor error.
-            # Reading it as an empty file would make a failed read look like
-            # a successful one.
-            raise FileNotFoundError(f"Could not read file: {path}")
-        return content
+        try:
+            # 0 lifts the SDK's own ceiling on an answer: a file is as large as it is.
+            return self._reach(
+                self._sandbox.fs.read_bytes, self._absolute(path), max_response_bytes=0
+            )
+        except import_daytona().v2.FileNotFoundError as error:
+            raise FileNotFoundError(f"Could not read file: {path}") from error

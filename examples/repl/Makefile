@@ -3,7 +3,7 @@
 PYTHON ?= python
 ARGS ?=
 
-.PHONY: all eval docker jupyter-server monty google-colab kaggle kaggle-gpu kaggle-live kaggle-gpu-live modal modal-gpu daytona daytona-gpu daytona-gpu-spot datalayer e2b coreweave coreweave-gpu cloudflare
+.PHONY: all eval docker jupyter-server monty google-colab kaggle kaggle-gpu kaggle-live kaggle-gpu-live modal modal-gpu daytona daytona-gpu datalayer e2b coreweave coreweave-gpu cloudflare
 
 all: eval docker jupyter-server monty google-colab modal daytona datalayer e2b coreweave cloudflare
 
@@ -52,20 +52,13 @@ modal-gpu: ## Modal REPL on a GPU (MODAL_GPU flavor, default T4)
 
 daytona: ## Daytona REPL (CPU)
 	@echo "==> Daytona REPL (CPU)"
-	@echo "    auth: DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_ORGANIZATION_ID"
+	@echo "    auth: DAYTONA_API_KEY, or DAYTONA_JWT_TOKEN with DAYTONA_PROJECT_ID"
 	@echo "    Definitions persist between lines: the interpreter holds one namespace."
 	$(PYTHON) daytona_sandbox_example.py $(ARGS)
 
 daytona-gpu: ## Daytona REPL on a GPU (DAYTONA_GPU flavor, default H100)
-	@echo "==> Daytona REPL (GPU: $${DAYTONA_GPU:-H100}; built from an image, so slower to start)"
+	@echo "==> Daytona REPL (GPU: $${DAYTONA_GPU:-H100}; its image is made on the way, so slower to start)"
 	DAYTONA_GPU=$${DAYTONA_GPU:-H100} $(PYTHON) daytona_sandbox_example.py --gpu "$${DAYTONA_GPU:-H100}" $(ARGS)
-
-daytona-gpu-spot: ## Daytona REPL on a SPOT GPU (DAYTONA_GPU flavor, default H100,H200)
-	@echo "==> Daytona REPL (spot GPU: $${DAYTONA_GPU:-H100,H200})"
-	@echo "    Preemptible capacity: cheaper, outside the GPU quota, and"
-	@echo "    reclaimed without warning. Creation fails at once when there"
-	@echo "    is none free — there is no queue to wait in."
-	DAYTONA_GPU=$${DAYTONA_GPU:-H100,H200} $(PYTHON) daytona_sandbox_example.py --gpu "$${DAYTONA_GPU:-H100,H200}" --spot $(ARGS)
 
 datalayer:
 	$(PYTHON) datalayer_sandbox_example.py

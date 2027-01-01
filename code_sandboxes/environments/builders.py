@@ -13,7 +13,7 @@ a service hold them: the provider-specific builders live in
 :func:`get_builder`, the way ``manage.get_manager`` loads a manager.
 
 An artifact is referenced by what the provider cannot change underneath it —
-an OCI digest, an E2B build id, a Daytona snapshot id, a Modal image id —
+an OCI digest, an E2B build id, a Daytona image id, a Modal image id —
 never by a name or a tag, which every provider lets move.
 """
 
@@ -22,7 +22,7 @@ from __future__ import annotations
 import importlib
 import re
 from collections.abc import Mapping
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -224,6 +224,19 @@ class BuildRequest(_Model):
         return self
 
 
+class ClosingBuilder:
+    """`close()`, and `with`, for a builder: nothing to let go of unless it says so."""
+
+    def close(self) -> None:
+        """Let go of what the builder opened itself. Twice is once."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        self.close()
+
+
 @runtime_checkable
 class EnvironmentBuilder(Protocol):
     """The eight operations of a variant's builder."""
@@ -248,6 +261,12 @@ class EnvironmentBuilder(Protocol):
 
     def delete(self, artifact: ArtifactReference) -> None: ...
 
+    def close(self) -> None: ...
+
+    def __enter__(self) -> Self: ...
+
+    def __exit__(self, *_error: object) -> None: ...
+
 
 #: What launching an artifact means to each variant that has one to launch
 #: (PLAN_ENV.md E2-02). `datalayer` is not here on purpose: see
@@ -255,7 +274,7 @@ class EnvironmentBuilder(Protocol):
 #: refuses to launch an artifact, and `test_environment_builders.py` says so.
 LAUNCH_ARGUMENTS: dict[str, str] = {
     "e2b": "template",
-    "daytona": "snapshot",
+    "daytona": "image",
     "modal": "image_id",
 }
 
@@ -266,7 +285,7 @@ def launch_arguments(
     """What launching this artifact means to its variant (PLAN_ENV.md E2-02).
 
     One neutral reference in, one variant's own argument out: E2B launches a
-    template build, Daytona a snapshot id, Modal an image id. A caller that
+    template build, Daytona and Modal an image id. A caller that
     has an artifact should not have to know which.
 
     The Datalayer variant is deliberately not here. A sandbox of it is started

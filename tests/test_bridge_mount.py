@@ -150,6 +150,21 @@ class _Dropped(_FakeBridgeFS):
     read = stat  # type: ignore[assignment]
 
 
+_TUNNELS: list[bm.BridgeTunnel] = []
+
+
+@pytest.fixture(autouse=True)
+def _no_tunnel_outlives_its_test():
+    """One left reconnecting with no delay takes a processor from every test after it."""
+    yield
+    while _TUNNELS:
+        tunnel = _TUNNELS.pop()
+        tunnel.close()
+        if tunnel._reconnector is not None:
+            tunnel._reconnector.join(5)
+            assert not tunnel._reconnector.is_alive()
+
+
 def _tunnel(connector, **kwargs) -> bm.BridgeTunnel:
     sleeps: list[float] = []
     kwargs.setdefault("sleep", sleeps.append)
@@ -157,6 +172,7 @@ def _tunnel(connector, **kwargs) -> bm.BridgeTunnel:
         "wss://relay.test/bridges/br-1", "mount-token", connect=connector, **kwargs
     )
     tunnel.sleeps = sleeps  # type: ignore[attr-defined]
+    _TUNNELS.append(tunnel)
     return tunnel
 
 
@@ -280,7 +296,7 @@ def test_a_dropped_connection_fails_the_operation_and_everything_after_it():
     tunnel = _tunnel(connector, sleep=lambda _delay: None)
     tunnel.open()
     ops = bm.BridgeOperations(tunnel, mode="ro")
-    connector.fail_times = 10_000  # never comes back in this test
+    connector.fail_times = math.inf  # never comes back in this test
     tunnel._client = _Dropped(tree)  # the wire goes under the next call
 
     with pytest.raises(bm.FuseOSError) as dropped:

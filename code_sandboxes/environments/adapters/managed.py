@@ -34,6 +34,7 @@ from ..builders import (
     CapabilityFinding,
     CapabilityReport,
     CapabilitySet,
+    ClosingBuilder,
     ValidationResult,
 )
 from ..errors import CAPABILITY_UNSUPPORTED, SPEC_INVALID, EnvironmentsError
@@ -42,7 +43,7 @@ from ..spec import GPU_SIZE_CLASSES, Environment, EnvironmentSpec
 __all__ = ["ManagedBuilder"]
 
 
-class ManagedBuilder:
+class ManagedBuilder(ClosingBuilder):
     """The half of a managed builder that needs no provider (§6, E2-06).
 
     Subclasses say what their provider is and what it cannot do; everything

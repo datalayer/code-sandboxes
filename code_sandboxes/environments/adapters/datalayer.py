@@ -58,6 +58,7 @@ from ..builders import (
     CapabilityFinding,
     CapabilityReport,
     CapabilitySet,
+    ClosingBuilder,
     ValidationResult,
     owner_cache_repository,
     owner_repository,
@@ -286,7 +287,7 @@ def _contract_user() -> list[str]:
     ]
 
 
-class Builder:
+class Builder(ClosingBuilder):
     """The Datalayer variant: BuildKit into the owner's ECR repository.
 
     Parameters

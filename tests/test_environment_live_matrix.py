@@ -237,9 +237,7 @@ class TestDaytona:
             finally:
                 sandbox.stop()
         finally:
-            import daytona
-
-            daytona.Daytona().snapshot.delete(artifact.provider_artifact_id)
+            builder.delete(artifact)
 
 
 class TestModal:

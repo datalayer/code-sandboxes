@@ -2,143 +2,131 @@
 #
 # BSD 3-Clause License
 
+# ruff: noqa: E402
+
 """The Daytona sandbox, against an interpreter that really runs the code.
 
-The fake below is not a mock answering with canned strings. What this variant
-does that is worth testing happens on either side of the wire — the code is
-rewritten before it goes out, and the stream that comes back is cut into lines
-and read for a marker — and only running the code it actually sends exercises
-both.
+`fake_daytona` holds every call to the signature of the installed SDK and
+answers with the SDK's own types, so what is tested here is what the SDK would
+have been asked.
 """
 
 from __future__ import annotations
 
-import contextlib
-import io
-import traceback
-from types import SimpleNamespace
+import asyncio
+import os
+import threading
 
 import pytest
 
+pytest.importorskip("daytona.v2")
+
+import daytona
+from daytona import v2
+from daytona.v2.types import InterpreterProcess, InterpreterResult, ProcessResult
+
 from code_sandboxes.base import Sandbox
-from code_sandboxes.exceptions import SandboxConfigurationError
-from code_sandboxes.manage import get_manager, manageable_variants
-from code_sandboxes.models import SandboxConfig, SandboxVariant
-from code_sandboxes.providers import get_provider
-from code_sandboxes.sandboxes.daytona.daytona import (
-    _VALUE_MARKER,
-    DaytonaSandbox,
-    _capture_trailing_value,
-    _Lines,
-    _split_marker,
+from code_sandboxes.exceptions import (
+    SandboxConfigurationError,
+    SandboxConnectionError,
+    SandboxExecutionError,
+    SandboxNotFoundError,
+    VariableNotFoundError,
 )
+from code_sandboxes.manage import SandboxManagementError, get_manager, manageable_variants
+from code_sandboxes.models import (
+    JupyterServerOptions,
+    SandboxConfig,
+    SandboxStatus,
+    SandboxVariant,
+)
+from code_sandboxes.providers import get_provider
+from code_sandboxes.sandboxes.daytona import daytona as implementation
+from code_sandboxes.sandboxes.daytona.daytona import DaytonaSandbox, _Lines, gpu_types
+
+from . import fake_daytona as fakes
 
 
-def _chunks(text: str, size: int = 7) -> list[str]:
-    """The text as the websocket would deliver it: cut anywhere at all."""
-    return [text[at : at + size] for at in range(0, len(text), size)] if text else []
+@pytest.fixture
+def project(monkeypatch):
+    return fakes.fake_daytona(monkeypatch)
 
 
-class _FakeInterpreter:
-    """Daytona's code interpreter, executed here instead of over there."""
+@pytest.fixture
+def start(project):
+    """Start a sandbox in the fake project, and stop it with the test."""
+    started = []
 
-    def __init__(self) -> None:
-        self.namespaces: dict[str | None, dict] = {None: {"__name__": "__main__"}}
-        self.contexts: list[SimpleNamespace] = []
-        self.calls: list[SimpleNamespace] = []
+    def _start(config: SandboxConfig | None = None, **kwargs) -> DaytonaSandbox:
+        sandbox = DaytonaSandbox(config=config or SandboxConfig(timeout=10.0), **kwargs)
+        started.append(sandbox)
+        sandbox.start()
+        return sandbox
 
-    def create_context(self, cwd=None):
-        context = SimpleNamespace(id=f"ctx-{len(self.contexts)}", cwd=cwd)
-        self.contexts.append(context)
-        self.namespaces[context.id] = {"__name__": "__main__"}
-        return context
-
-    def run_code(
-        self,
-        code,
-        *,
-        context=None,
-        on_stdout=None,
-        on_stderr=None,
-        on_error=None,
-        envs=None,
-        timeout=None,
-    ):
-        self.calls.append(SimpleNamespace(code=code, context=context, envs=envs, timeout=timeout))
-        namespace = self.namespaces[context.id if context else None]
-        out, err, error = io.StringIO(), io.StringIO(), None
-        try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                exec(compile(code, "<daytona>", "exec"), namespace)  # noqa: S102
-        except BaseException as exc:  # the sandbox reports a failure, it never raises
-            error = SimpleNamespace(
-                name=type(exc).__name__, value=str(exc), traceback=traceback.format_exc()
-            )
-        for chunk in _chunks(out.getvalue()):
-            if on_stdout:
-                on_stdout(SimpleNamespace(output=chunk))
-        for chunk in _chunks(err.getvalue()):
-            if on_stderr:
-                on_stderr(SimpleNamespace(output=chunk))
-        if error is not None and on_error:
-            on_error(error)
-        return SimpleNamespace(stdout=out.getvalue(), stderr=err.getvalue(), error=error)
+    yield _start
+    for sandbox in started:
+        sandbox.stop()
 
 
-class _FakeFilesystem:
-    def __init__(self) -> None:
-        self.files: dict[str, bytes] = {}
-
-    def upload_file(self, src, dst, timeout=1800):
-        if isinstance(src, bytes):
-            self.files[dst] = src
-            return
-        with open(src, "rb") as handle:
-            self.files[dst] = handle.read()
-
-    def download_file(self, *args):
-        return self.files.get(args[0])
+# --- The fake is the SDK's shape ------------------------------------------
 
 
-class _FakeDaytonaSandbox:
-    def __init__(self) -> None:
-        self.id = "sbx-test"
-        self.name = None
-        self.labels: dict[str, str] = {}
-        self.code_interpreter = _FakeInterpreter()
-        self.fs = _FakeFilesystem()
-        self.deleted = False
-        self.stopped = False
-        self.spot_evicted_at = None
-        #: How often the record was re-read. Asking Daytona is a round trip,
-        #: so a test can say when one was worth making.
-        self.refreshes = 0
-
-    def refresh_data(self):
-        self.refreshes += 1
-
-    def delete(self):
-        self.deleted = True
-
-    def stop(self):
-        self.stopped = True
+@pytest.mark.parametrize(
+    "fake",
+    [
+        fakes.FakeClient,
+        fakes.FakeSandbox,
+        fakes.FakeInterpreter,
+        fakes.FakeProcesses,
+        fakes.FakeProcessHandle,
+        fakes.FakeFiles,
+        fakes.FakePorts,
+        fakes.FakeImages,
+        fakes.FakeRegistries,
+    ],
+)
+def test_the_fake_offers_nothing_the_sdk_does_not(fake):
+    for name in vars(fake):
+        if not name.startswith("_") and name not in fakes.OURS:
+            assert hasattr(fake._real, name), f"{fake._real.__name__} has no {name}"
 
 
-def _started(config: SandboxConfig | None = None, **kwargs) -> DaytonaSandbox:
-    """A sandbox wired to the fake, as `start()` would have left it."""
-    sandbox = DaytonaSandbox(config=config or SandboxConfig(timeout=10.0), **kwargs)
-    sandbox._started = True
-    sandbox._sandbox = _FakeDaytonaSandbox()
-    sandbox._default_context = sandbox.create_context("default")
-    return sandbox
+@pytest.mark.parametrize(
+    "name",
+    [
+        "state",
+        "labels",
+        "image",
+        "region",
+        "error",
+        "cpu",
+        "memory_mib",
+        "gpu_type",
+        "gpu_count",
+        "spot_evicted_at",
+        "interpreter",
+        "process",
+        "fs",
+        "ports",
+    ],
+)
+def test_what_is_read_from_a_sandbox_is_there(name):
+    assert hasattr(fakes.FakeSandbox._real, name)
+
+
+def test_the_fake_refuses_a_call_the_sdk_would_not_take(project):
+    with pytest.raises(TypeError):
+        project.v2.create(image="python")
+    with pytest.raises(TypeError):
+        project.v2.create_gpu("img_1", spot=True)
 
 
 # --- What the caller gets back ------------------------------------------
 
 
-def test_state_survives_between_calls():
+def test_state_survives_between_calls(start):
     """One namespace per sandbox: that is why the interpreter is used at all."""
-    sandbox = _started()
+    sandbox = start()
 
     sandbox.run_code("x = 40")
     result = sandbox.run_code("x + 2")
@@ -147,8 +135,8 @@ def test_state_survives_between_calls():
     assert result.text == "42"
 
 
-def test_trailing_expression_answers_like_a_repl():
-    sandbox = _started()
+def test_trailing_expression_answers_like_a_repl(start):
+    sandbox = start()
 
     assert sandbox.run_code("1 + 1").text == "2"
     # A statement has no value, and none is invented for it.
@@ -157,168 +145,219 @@ def test_trailing_expression_answers_like_a_repl():
     assert sandbox.run_code("print('hi')").text is None
 
 
-def test_the_marker_never_reaches_the_caller():
-    """The line carrying the value is ours, and is taken back out."""
-    sandbox = _started()
-    streamed: list[str] = []
+def test_what_a_cell_displays_is_a_result_too(start):
+    result = start().run_code(
+        "from IPython.display import HTML, display\ndisplay(HTML('<b>x</b>'))\n'last'"
+    )
 
-    result = sandbox.run_code("print('hello')\n1 + 1", on_stdout=lambda m: streamed.append(m.line))
-
-    assert result.stdout == "hello"
-    assert streamed == ["hello"]
-    assert _VALUE_MARKER not in result.stdout
-
-
-def test_output_cut_across_chunks_is_put_back_together():
-    """A websocket cuts where it likes; an OutputMessage is still a line."""
-    sandbox = _started()
-    long_line = "x" * 40
-
-    result = sandbox.run_code(f"print({long_line!r})\nprint('second')")
-
-    assert [message.line for message in result.logs.stdout] == [long_line, "second"]
+    shown, last = result.results
+    assert shown.data["text/html"] == "<b>x</b>"
+    assert not shown.is_main_result
+    assert last.is_main_result
+    assert last.data["text/plain"] == "'last'"
 
 
-def test_a_line_never_terminated_keeps_the_marker_out_of_it():
-    """`write` leaves the stream mid-line, so the marker lands on that line."""
-    sandbox = _started()
+def test_the_code_goes_out_as_it_was_written(start):
+    sandbox = start()
+    sandbox.run_code("x = 1\nx")
 
-    result = sandbox.run_code("import sys; sys.stdout.write('no newline')")
-
-    assert result.stdout == "no newline"
-    # And the value written by that call — the number of characters — is read.
-    assert result.text == "10"
+    assert sandbox._sandbox.interpreter.runs[-1].args == ("x = 1\nx",)
 
 
-def test_stderr_is_kept_apart():
-    sandbox = _started()
+def test_output_comes_back_as_lines(start):
+    result = start().run_code("import sys\nprint('one')\nprint('two')\nsys.stdout.write('three');")
 
-    result = sandbox.run_code("import sys; sys.stderr.write('warned\\n')")
+    assert [message.line for message in result.logs.stdout] == ["one", "two", "three"]
+
+
+def test_stderr_is_kept_apart(start):
+    result = start().run_code("import sys; sys.stderr.write('warned\\n');")
 
     assert result.stderr == "warned"
     assert result.stdout == ""
 
 
-def test_raising_code_comes_back_as_a_code_error():
+def test_raising_code_comes_back_as_a_code_error(start):
     """The sandbox worked; the code did not. Those are different failures."""
-    sandbox = _started()
-
-    result = sandbox.run_code("raise ValueError('boom')")
+    raised = []
+    result = start().run_code("x = 1\n\nraise ValueError('boom')", on_error=raised.append)
 
     assert result.execution_ok
-    assert result.code_error is not None
     assert result.code_error.name == "ValueError"
     assert result.code_error.value == "boom"
+    assert "line 3" in result.code_error.traceback or "----> 3" in result.code_error.traceback
+    assert raised == [result.code_error]
     assert not result.success
 
 
-def test_the_interpreter_refusing_is_an_execution_failure():
-    sandbox = _started()
+def test_the_interpreter_refusing_is_an_execution_failure(start):
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = RuntimeError("connection closed")
 
-    def explode(*_args, **_kwargs):
-        raise RuntimeError("websocket closed")
-
-    sandbox._sandbox.code_interpreter.run_code = explode
     result = sandbox.run_code("1 + 1")
 
     assert not result.execution_ok
-    assert "websocket closed" in (result.execution_error or "")
+    assert "connection closed" in result.execution_error
 
 
-def test_a_traceback_names_the_line_the_caller_wrote():
-    """The capture rewrites the tail; everything before it keeps its place."""
-    sandbox = _started()
+def test_running_out_of_time_says_so(start):
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = InterpreterResult(
+        process=InterpreterProcess(reason="timed_out")
+    )
 
-    result = sandbox.run_code("x = 1\n\n\nundefined_name\n")
+    result = sandbox.run_code("while True: pass", timeout=0.5)
 
-    assert result.code_error is not None
-    assert result.code_error.name == "NameError"
-    assert "line 4" in result.code_error.traceback
-
-
-def test_the_capture_leaves_nothing_behind_in_the_namespace():
-    sandbox = _started()
-
-    sandbox.run_code("1 + 1")
-    names = sandbox._sandbox.code_interpreter.namespaces[None]
-
-    assert [name for name in names if name.startswith("_code_sandboxes")] == []
+    assert not result.execution_ok
+    assert result.execution_error == "Execution timed out after 0.5 seconds"
+    assert sandbox._sandbox.interpreter.runs[-1].kwargs["timeout"] == 0.5
 
 
-# --- What is sent out ----------------------------------------------------
+def test_code_that_ends_on_the_interrupt_of_a_timeout_ran_out_of_time(start):
+    """Daytona interrupts code whose time is up, and most of it ends there."""
+    sandbox = start()
+    code = "import time; time.sleep(0.05); raise KeyboardInterrupt"
+
+    assert "timed out after 0.01" in sandbox.run_code(code, timeout=0.01).execution_error
+    assert sandbox.run_code(code, timeout=10).code_error.name == "KeyboardInterrupt"
 
 
-def test_a_sub_second_timeout_is_rounded_up_to_a_whole_one():
-    """Daytona counts in whole seconds, and reads 0 as no limit at all."""
-    sandbox = _started()
+def test_a_lost_kernel_is_not_a_success(start):
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = InterpreterResult(
+        process=InterpreterProcess(reason="signaled", signal="KILL")
+    )
 
-    sandbox.run_code("1", timeout=0.5)
+    result = sandbox.run_code("x = bytearray(10**12)")
 
-    assert sandbox._sandbox.code_interpreter.calls[-1].timeout == 1
-
-
-def test_environment_variables_are_passed_through():
-    sandbox = _started()
-
-    sandbox.run_code("1", envs={"TOKEN": "secret"})
-
-    assert sandbox._sandbox.code_interpreter.calls[-1].envs == {"TOKEN": "secret"}
+    assert not result.execution_ok
+    assert "signaled by KILL" in result.execution_error
 
 
-def test_the_default_context_is_daytonas_own():
-    sandbox = _started()
-
-    sandbox.run_code("1", context=sandbox._default_context)
-
-    assert sandbox._sandbox.code_interpreter.calls[-1].context is None
-    assert sandbox._sandbox.code_interpreter.contexts == []
-
-
-def test_a_created_context_really_is_isolated():
-    sandbox = _started()
-    other = sandbox.create_context()
-
-    sandbox.run_code("x = 1")
-    result = sandbox.run_code("x", context=other)
-
-    assert result.code_error is not None
-    assert result.code_error.name == "NameError"
-    # And made once, however often it is used.
-    sandbox.run_code("2", context=other)
-    assert len(sandbox._sandbox.code_interpreter.contexts) == 1
-
-
-def test_a_non_python_language_is_refused():
-    sandbox = _started()
-
+def test_a_non_python_language_is_refused(start):
     with pytest.raises(ValueError, match="only supports Python"):
-        sandbox.run_code("SELECT 1", language="sql")
+        start().run_code("SELECT 1", language="sql")
 
 
-# --- The code that is not rewritten --------------------------------------
+# --- Output as it comes ---------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "x = 1",  # no trailing expression
-        "x = (",  # will not parse: the sandbox reports the syntax error
-        "async def f():\n    pass",
-        "value = await thing()",
-    ],
-)
-def test_code_without_a_capturable_value_is_sent_verbatim(code):
-    assert _capture_trailing_value(code) == code
+def test_output_is_handed_on_while_the_code_runs(start, monkeypatch):
+    """The line arrives before the run is over, in the caller's own thread."""
+    monkeypatch.setattr(implementation, "LIVE_AFTER", 0.01)
+    sandbox = start()
+    sandbox._sandbox.process.frames = [("stdout", "ea"), ("stdout", "rly\nla")]
+    seen = threading.Event()
+    lines, threads = [], set()
+
+    def on_stdout(message):
+        lines.append(message.line)
+        threads.add(threading.get_ident())
+        seen.set()
+
+    sandbox.run_code("import builtins")
+    sandbox._sandbox.interpreter.shells[None].user_ns["seen"] = seen
+    result = sandbox.run_code(
+        "assert seen.wait(5)\nprint('early')\nprint('late')", on_stdout=on_stdout
+    )
+
+    assert result.success, result.code_error
+    assert lines == ["early", "late"]
+    assert [message.line for message in result.logs.stdout] == ["early", "late"]
+    assert threads == {threading.get_ident()}
 
 
-def test_an_awaited_trailing_expression_is_left_alone():
-    """Binding an await to a name outside a coroutine does not parse."""
-    code = "await thing()"
+def test_a_short_run_is_not_followed(start):
+    sandbox = start()
+    lines = []
 
-    assert _capture_trailing_value(code) == code
+    sandbox.run_code("print('hi')", on_stdout=lambda message: lines.append(message.line))
+
+    assert lines == ["hi"]
+    assert sandbox._sandbox.process._calls == []
 
 
-# --- Lines ---------------------------------------------------------------
+def test_a_follower_that_fails_loses_nothing(start, monkeypatch):
+    monkeypatch.setattr(implementation, "LIVE_AFTER", 0.01)
+    sandbox = start()
+
+    def refuse(**_):
+        raise RuntimeError("no listing")
+
+    sandbox._sandbox.process.list = refuse
+    lines = []
+    result = sandbox.run_code(
+        "import time; time.sleep(0.1); print('hi')",
+        on_stdout=lambda message: lines.append(message.line),
+    )
+
+    assert result.success
+    assert lines == ["hi"]
+
+
+def test_a_callback_that_raises_is_an_execution_failure(start):
+    def refuse(_):
+        raise RuntimeError("the reader went away")
+
+    result = start().run_code("print('hi')", on_stdout=refuse)
+
+    assert not result.execution_ok
+    assert "the reader went away" in result.execution_error
+
+
+def _runs_until_interrupted(sandbox):
+    """Code that only an interrupt ends, in the fake as in Daytona; and its signals."""
+    processes = sandbox._sandbox.process
+    processes.frames = [("stdout", "early\n")]
+    sandbox.run_code("kept = 1")
+    sandbox._sandbox.interpreter.shells[None].user_ns["sent"] = processes.signalled
+    return "if sent.wait(5): raise KeyboardInterrupt", processes
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
+def test_a_callback_that_raises_ends_the_run(start, monkeypatch, raised):
+    """Nobody takes its answer any more, so it is over before the caller goes on."""
+    monkeypatch.setattr(implementation, "LIVE_AFTER", 0.01)
+    sandbox = start()
+    code, processes = _runs_until_interrupted(sandbox)
+
+    def refuse(_):
+        raise raised("the reader went away")
+
+    if raised is RuntimeError:
+        result = sandbox.run_code(code, on_stdout=refuse)
+        assert not result.execution_ok
+        assert "the reader went away" in result.execution_error
+    else:
+        with pytest.raises(KeyboardInterrupt, match="the reader went away"):
+            sandbox.run_code(code, on_stdout=refuse)
+
+    assert [signal for _, signal in processes.killed] == ["INT"]
+    assert processes.running == {}
+    assert sandbox.get_variable("kept") == 1
+
+
+def test_a_run_that_ignores_its_interrupt_is_not_waited_for_without_end(start, monkeypatch, caplog):
+    monkeypatch.setattr(implementation, "LIVE_AFTER", 0.01)
+    monkeypatch.setattr(implementation, "INTERRUPT_TIMEOUT", 0.05)
+    sandbox = start()
+    processes = sandbox._sandbox.process
+    processes.frames = [("stdout", "early\n")]
+    released = threading.Event()
+    sandbox.run_code("1")
+    sandbox._sandbox.interpreter.shells[None].user_ns["released"] = released
+
+    def refuse(_):
+        raise RuntimeError("the reader went away")
+
+    result = sandbox.run_code("released.wait(5)", on_stdout=refuse)
+    still_running = bool(processes.running)
+    released.set()
+    fakes.wait_until(lambda: not processes.running)
+
+    assert still_running
+    assert "the reader went away" in result.execution_error
+    assert "may still be running" in caplog.text
 
 
 def test_lines_holds_a_partial_line_until_the_rest_arrives():
@@ -328,321 +367,686 @@ def test_lines_holds_a_partial_line_until_the_rest_arrives():
     assert lines.feed("c\nde") == ["abc"]
     assert lines.feed("f\ng\n") == ["def", "g"]
     assert lines.flush() == []
-
-
-def test_a_marker_sharing_a_line_with_real_output_is_split_off():
-    text, value = _split_marker(f'partial{_VALUE_MARKER}"7"')
-
-    assert (text, value) == ("partial", "7")
-
-
-def test_a_line_that_merely_looks_like_a_marker_is_left_whole():
-    line = f"{_VALUE_MARKER}not json"
-
-    assert _split_marker(line) == (line, None)
-
-
-def test_lines_gives_up_what_never_got_a_newline():
-    lines = _Lines()
-
     lines.feed("tail")
-
     assert lines.flush() == ["tail"]
     assert lines.flush() == []
+
+
+# --- Where the code runs ---------------------------------------------------
+
+
+def test_the_default_context_is_daytonas_own(start):
+    sandbox = start()
+
+    sandbox.run_code("1", context=sandbox._default_context)
+
+    assert "context" not in sandbox._sandbox.interpreter.runs[-1].kwargs
+    assert sandbox._sandbox.interpreter.made == 0
+
+
+def test_a_created_context_really_is_isolated(start):
+    sandbox = start()
+    other = sandbox.create_context()
+
+    sandbox.run_code("x = 1")
+    result = sandbox.run_code("x", context=other)
+
+    assert result.code_error.name == "NameError"
+    # And made once, however often it is used.
+    sandbox.run_code("2", context=other)
+    assert sandbox._sandbox.interpreter.made == 1
+
+
+def test_a_context_daytona_ended_is_made_again_for_the_next_run(start):
+    sandbox = start()
+    other = sandbox.create_context()
+    sandbox.run_code("x = 1", context=other)
+    sandbox._sandbox.interpreter.next = v2.SessionEndedError("the kernel exited")
+
+    assert not sandbox.run_code("x", context=other).execution_ok
+    assert sandbox.run_code("2", context=other).text == "2"
+    assert sandbox._sandbox.interpreter.made == 2
+
+
+@pytest.fixture
+def own_environ(monkeypatch):
+    """The stand-in runs cells in this process: its environment, kept to one test."""
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("TOKEN", raising=False)
+    monkeypatch.delenv("KEPT", raising=False)
+
+
+def test_environment_variables_last_for_one_run(start, own_environ):
+    sandbox = start()
+    sandbox.run_code("import os; os.environ['KEPT'] = 'before'")
+
+    read = "os.environ.get('TOKEN'), os.environ.get('KEPT')"
+    assert sandbox.run_code(read, envs={"TOKEN": "t", "KEPT": "now"}).text == "('t', 'now')"
+    assert sandbox.run_code(read).text == "(None, 'before')"
+    names = sandbox._sandbox.interpreter.namespace()
+    assert [name for name in names if name.startswith("_code_sandboxes")] == []
+
+
+def test_environment_variables_are_put_back_after_a_failure(start, own_environ):
+    sandbox = start()
+
+    sandbox.run_code("raise ValueError", envs={"TOKEN": "t"})
+
+    assert sandbox.run_code("import os; os.environ.get('TOKEN')").text is None
+
+
+# --- Interrupting ---------------------------------------------------------
+
+
+def test_an_interrupt_signals_the_code_that_is_running(start):
+    sandbox = start()
+    processes = sandbox._sandbox.process
+    released = threading.Event()
+    sandbox.run_code("1")
+    sandbox._sandbox.interpreter.shells[None].user_ns["released"] = released
+    answers = []
+    worker = threading.Thread(target=lambda: answers.append(sandbox.run_code("released.wait(5)")))
+    worker.start()
+    fakes.wait_until(lambda: processes.running)
+
+    assert sandbox.interrupt() is True
+    released.set()
+    worker.join()
+
+    assert [signal for _, signal in processes.killed] == ["INT"]
+    assert answers[0].interrupted
+
+
+def _interrupted_during(sandbox, reply, **options):
+    """Run something `reply` is the answer to, with an interrupt on its way meanwhile."""
+    interpreter = sandbox._sandbox.interpreter
+    delivered = []
+
+    def run(code, /, **_):
+        process = sandbox._sandbox.process._begin(code)
+        delivered.append(sandbox.interrupt())
+        sandbox._sandbox.process._end(process)
+        return reply(process)
+
+    interpreter.run = run
+    return sandbox.run_code("work()", **options), delivered
+
+
+def test_a_run_that_times_out_after_its_interrupt_timed_out(start):
+    """It caught the interrupt, and went on until its time was up."""
+    result, delivered = _interrupted_during(
+        start(),
+        lambda process: InterpreterResult(
+            process=InterpreterProcess(reason="timed_out", process_id=process)
+        ),
+        timeout=3,
+    )
+
+    assert delivered == [True]
+    assert not result.execution_ok
+    assert result.execution_error == "Execution timed out after 3 seconds"
+    assert result.interrupted
+
+
+@pytest.mark.parametrize(("signal", "ok"), [("INT", True), ("KILL", False)])
+def test_an_interrupted_run_that_lost_its_kernel_failed(start, signal, ok):
+    """One still queued ends on the interrupt itself; any other signal is a loss."""
+    result, _ = _interrupted_during(
+        start(),
+        lambda process: InterpreterResult(
+            process=InterpreterProcess(reason="signaled", signal=signal, process_id=process)
+        ),
+    )
+
+    assert result.execution_ok is ok
+    assert result.interrupted
+    assert not result.success
+
+
+def test_an_interrupt_that_was_not_delivered_interrupted_nothing(start, monkeypatch):
+    def refuse(*_, **__):
+        raise RuntimeError("no route")
+
+    monkeypatch.setattr(fakes.FakeProcessHandle, "kill", refuse)
+    result, delivered = _interrupted_during(
+        start(),
+        lambda process: InterpreterResult(
+            process=InterpreterProcess(reason="exited", process_id=process)
+        ),
+    )
+
+    assert delivered == [False]
+    assert result.success
+    assert not result.interrupted
+
+
+def test_an_interrupt_with_nothing_running_delivers_nothing(start):
+    sandbox = start()
+
+    assert sandbox.interrupt() is False
+    assert sandbox._do_interrupt() is False
+    assert sandbox._sandbox.process.killed == []
 
 
 # --- Variables and files -------------------------------------------------
 
 
-def test_variables_cross_as_json():
-    sandbox = _started()
+def test_variables_cross_as_json(start):
+    sandbox = start()
 
-    sandbox.set_variable("payload", {"a": [1, 2], "b": "three"})
+    sandbox.set_variable("payload", {"a": [1, 2], "b": "three\nlines"})
 
-    assert sandbox.get_variable("payload") == {"a": [1, 2], "b": "three"}
+    assert sandbox.get_variable("payload") == {"a": [1, 2], "b": "three\nlines"}
+    assert sandbox.run_code("payload['a']").text == "[1, 2]"
 
 
-def test_a_value_that_cannot_be_encoded_is_refused_with_a_reason():
-    sandbox = _started()
+def test_a_variable_that_cannot_be_encoded_arrives_as_its_repr(start):
+    sandbox = start()
+    sandbox.run_code("value = {1, 2}")
 
+    assert sandbox.get_variable("value") == "{1, 2}"
+
+
+def test_a_variable_that_is_not_there_is_not_found(start):
+    with pytest.raises(VariableNotFoundError):
+        start().get_variable("nowhere")
+
+
+def test_a_value_that_cannot_be_encoded_is_refused_with_a_reason(start):
     with pytest.raises(SandboxConfigurationError, match="cannot be encoded"):
-        sandbox.set_variable("fn", lambda: None)
+        start().set_variable("fn", lambda: None)
 
 
-def test_bytes_go_through_the_filesystem_api_not_through_the_code():
+def test_bytes_go_through_the_filesystem_api_not_through_the_code(start):
     """A large file should not have to become a large program."""
-    sandbox = _started()
+    sandbox = start()
 
     sandbox.files.write_bytes("/work/hello.bin", b"content", make_dirs=False)
 
     assert sandbox._sandbox.fs.files["/work/hello.bin"] == b"content"
     assert sandbox.files.read_bytes("/work/hello.bin") == b"content"
-    # Nothing was executed to move those bytes.
-    assert sandbox._sandbox.code_interpreter.calls == []
+    # Nothing was executed to move those bytes, or to find where they go.
+    assert sandbox._sandbox.interpreter.runs == []
+    assert sandbox._sandbox.process._calls == []
 
 
-# --- Lifecycle -----------------------------------------------------------
+def test_a_relative_path_starts_from_the_working_directory(start):
+    sandbox = start()
+
+    sandbox._write_file("notes.txt", b"one")
+    sandbox._write_file("./more.txt", b"two")
+
+    assert set(sandbox._sandbox.fs.files) == {"/home/daytona/notes.txt", "/home/daytona/more.txt"}
+    # Asked for once.
+    assert [call.name for call in sandbox._sandbox.process._calls] == ["run"]
 
 
-def test_stopping_deletes_the_sandbox_by_default():
-    sandbox = _started()
-    fake = sandbox._sandbox
+def test_a_file_that_is_not_there_is_not_found(start):
+    with pytest.raises(FileNotFoundError):
+        start()._read_file("/nowhere")
 
-    sandbox.stop()
 
-    assert fake.deleted
+# --- Starting -------------------------------------------------------------
+
+
+def test_a_start_is_one_request(start, project):
+    sandbox = start()
+
+    assert project.v2.calls == ["create"]
+    assert sandbox._sandbox.calls == []
+    assert sandbox.info.status == SandboxStatus.RUNNING
+    assert sandbox.info.metadata["image"] == "daytona-default"
+
+
+def test_a_sandbox_never_outlives_its_timers(start, project):
+    """Daytona ends it, and deletes it, whatever becomes of this process."""
+    start()
+
+    asked = project.v2.created.kwargs
+    assert asked["persistent"] is False
+    assert asked["lifecycle_policy"] == {
+        "timeout_seconds": 86400,
+        "on_timeout": "delete",
+        "idle_expiry_seconds": 900,
+        "on_idle_timeout": "delete",
+    }
+
+
+def test_a_sandbox_that_is_kept_stops_when_idle_and_is_deleted_in_the_end(start, project):
+    start(SandboxConfig(idle_timeout=5, max_lifetime=3600), delete_on_stop=False)
+
+    asked = project.v2.created.kwargs
+    assert asked["persistent"] is True
+    assert asked["lifecycle_policy"] == {
+        "timeout_seconds": 3600,
+        "on_timeout": "delete",
+        # The shortest Daytona keeps.
+        "idle_expiry_seconds": 60,
+        "on_idle_timeout": "stop",
+    }
+
+
+@pytest.mark.parametrize("lifetime", [0, -1, 86401])
+def test_a_life_daytona_cannot_give_is_refused(project, lifetime):
+    with pytest.raises(SandboxConfigurationError, match="max_lifetime"):
+        DaytonaSandbox(config=SandboxConfig(max_lifetime=lifetime)).start()
+    assert project.v2.calls == []
+
+
+def test_the_configuration_travels(start, project):
+    sandbox = start(
+        SandboxConfig(
+            name="tan-law-5384",
+            env_vars={"A": "b"},
+            cpu_limit=1.2,
+            memory_limit=4 * 1024**3,
+            network_policy="allowlist",
+            allowed_hosts=["pypi.org"],
+        ),
+        region="eu",
+        image="img_mine",
+        spot=True,
+    )
+
+    created = project.v2.created
+    assert created.args == ("img_mine",)
+    asked = created.kwargs
+    assert asked["env"] == {"A": "b"}
+    assert asked["region"] == "eu"
+    assert asked["spot"] is True
+    assert asked["network_policy"] == {"allow_domains": ["pypi.org"]}
+    assert asked["labels"] == {"created-by": "code-sandboxes", "name": "tan-law-5384"}
+    # A limit, so what is asked for and what may be reached are the same.
+    assert asked["resources"] == v2.Resources(
+        cpu=1.5, cpu_max=1.5, memory_mib=4096, memory_max_mib=4096
+    )
+    assert sandbox.info.resources.memory == 4096
+
+
+def test_a_name_may_be_repeated(start, project):
+    """Daytona answers a repeated `name=` with the sandbox that has it."""
+    first, second = (start(SandboxConfig(name="same")) for _ in range(2))
+
+    assert first.sandbox_id != second.sandbox_id
+    calls = [call.kwargs for call in project.v2._calls]
+    assert all("name" not in asked for asked in calls)
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+
+
+def test_no_network_is_no_network(start, project):
+    start(SandboxConfig(network_policy="none"))
+
+    assert project.v2.created.kwargs["network_policy"] == {"block_all": True}
+
+
+def test_an_allowlist_of_nothing_is_refused(project):
+    with pytest.raises(SandboxConfigurationError, match="allowed_hosts"):
+        DaytonaSandbox(config=SandboxConfig(network_policy="allowlist")).start()
+    assert project.v2.calls == []
+
+
+@pytest.mark.parametrize("delete_on_stop", [True, False])
+def test_a_sandbox_that_did_not_start_is_deleted(project, delete_on_stop):
+    project.v2.next = {"state": "starting"}
+    sandbox = DaytonaSandbox(delete_on_stop=delete_on_stop)
+
+    with pytest.raises(SandboxConnectionError, match="did not start"):
+        sandbox.start()
+
+    assert project.v2.sandboxes == {}
+    assert project.closed == 1
     assert not sandbox.is_started
 
 
-def test_a_sandbox_can_be_left_standing_for_later():
-    sandbox = _started(delete_on_stop=False)
-    fake = sandbox._sandbox
+def test_a_start_that_fails_after_the_sandbox_is_there_deletes_it(project, monkeypatch):
+    def refuse(*_):
+        raise RuntimeError("no context")
+
+    monkeypatch.setattr(DaytonaSandbox, "create_context", refuse)
+    with pytest.raises(RuntimeError, match="no context"):
+        DaytonaSandbox(delete_on_stop=False).start()
+
+    assert project.v2.sandboxes == {}
+    assert project.closed == 1
+
+
+def test_a_python_version_is_an_image_imported_on_the_way(start, project):
+    start(python_version="3.12")
+
+    created = project.v2.created
+    assert created.name == "create_from_build"
+    assert created.args[0].to_dockerfile() == "FROM python:3.12-slim-bookworm\n"
+
+
+def test_an_image_builder_is_built_on_the_way(start, project):
+    builder = v2.ImageBuilder.debian_slim("3.13").pip_install("numpy")
+
+    start(image=builder)
+
+    assert project.v2.created.name == "create_from_build"
+    assert project.v2.created.args == (builder,)
+
+
+def test_two_things_to_start_from_are_refused():
+    with pytest.raises(SandboxConfigurationError, match="two different things"):
+        DaytonaSandbox(image="img_1", python_version="3.12").start()
+
+
+def test_something_that_is_no_image_is_refused():
+    with pytest.raises(SandboxConfigurationError, match="ImageBuilder"):
+        DaytonaSandbox(image=object()).start()
+
+
+# --- From where an event loop runs ----------------------------------------
+
+
+async def test_a_notebook_can_use_it(start):
+    """The SDK's own client refuses a thread that runs a loop, as every cell does."""
+    assert asyncio.get_running_loop()
+    sandbox = start()
+    lines = []
+
+    assert sandbox.run_code("1 + 1").text == "2"
+    sandbox.run_code("print('hi')", on_stdout=lambda message: lines.append(message.line))
+    assert lines == ["hi"]
+
+
+async def test_the_sdk_itself_refuses_that_thread():
+    """What `outside_loop` is for, and the day it can go."""
+    client = daytona.Daytona(daytona.DaytonaConfig(api_key="dtn_test"))
+    with pytest.raises(daytona.DaytonaError, match="running event loop"):
+        client.v2.get("sbx_1")
+    client.close()
+
+
+# --- GPUs and preemptible capacity ----------------------------------------
+
+
+def test_a_gpu_daytona_does_not_have_is_refused_by_name():
+    with pytest.raises(SandboxConfigurationError, match="no GPU called 'A100'"):
+        gpu_types("A100", v2)
+    # One bad name in a list is still a refusal: falling back silently to the
+    # rest would hand out a GPU nobody asked for.
+    with pytest.raises(SandboxConfigurationError, match="no GPU called 'A100'"):
+        gpu_types("H100,A100", v2)
+
+
+def test_several_gpus_are_an_ordered_list_of_preferences():
+    assert gpu_types("H100, rtx_pro_6000 ,T4", v2) == ["h100", "rtx-pro-6000", "t4"]
+    # A name repeated is still one preference, in the place it was first named.
+    assert gpu_types("H100,h100", v2) == ["h100"]
+
+
+def test_a_gpu_sandbox_starts_from_an_image_and_is_deleted_when_idle(start, project):
+    sandbox = start(
+        SandboxConfig(gpu="H100,T4"), image="img_cuda", gpu_count=2, delete_on_stop=False
+    )
+
+    created = project.v2.created
+    assert (created.name, created.args) == ("create_gpu", ("img_cuda",))
+    assert created.kwargs["gpu_type"] == ["h100", "t4"]
+    assert created.kwargs["gpu_count"] == 2
+    # It has no stopped state, so what ends it deletes it.
+    assert created.kwargs["lifecycle_policy"]["on_idle_timeout"] == "delete"
+    remote = sandbox._sandbox
+    sandbox.stop()
+    assert remote.calls == ["delete"]
+
+
+def test_a_gpu_sandbox_with_no_image_gets_a_python_one(start, project):
+    start(SandboxConfig(gpu="h100"), region="eu")
+
+    (made,) = project.v2.images.made()
+    assert made.args[0].to_dockerfile() == "FROM python:3.13-slim-bookworm\n"
+    assert made.kwargs["builder_sandbox"] == {"region": "eu"}
+    assert project.v2.created.args == ("img_1",)
+    assert project.v2.created.kwargs["gpu_type"] == "h100"
+
+
+def test_a_gpu_image_that_fails_says_why(project):
+    project.v2.images.outcome = {"status": "failed", "error": "no such tag"}
+
+    with pytest.raises(SandboxConfigurationError, match="no such tag"):
+        DaytonaSandbox(config=SandboxConfig(gpu="h100")).start()
+    assert project.v2.calls == []
+
+
+def test_a_preemptible_gpu_is_refused(project):
+    with pytest.raises(SandboxConfigurationError, match="no preemptible GPU"):
+        DaytonaSandbox(config=SandboxConfig(gpu="H100"), spot=True).start()
+    assert project.v2.calls == []
+
+
+def test_being_reclaimed_is_reported_as_being_reclaimed(start):
+    """A dropped connection and an eviction read alike without asking."""
+    sandbox = start(spot=True)
+    sandbox._sandbox.spot_evicted_at = fakes.NOW
+    sandbox._sandbox.interpreter.next = RuntimeError("connection closed")
+
+    assert f"reclaimed at {fakes.NOW}" in sandbox.run_code("1 + 1").execution_error
+
+
+def test_a_failure_that_is_not_an_eviction_is_still_reported_as_itself(start):
+    sandbox = start(spot=True)
+    sandbox._sandbox.interpreter.next = RuntimeError("connection closed")
+
+    result = sandbox.run_code("1 + 1")
+
+    assert "connection closed" in result.execution_error
+    assert "reclaimed" not in result.execution_error
+
+
+def test_a_sandbox_on_demand_is_never_asked_whether_it_was_reclaimed(start):
+    """The question costs a round trip and has one answer for on-demand."""
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = RuntimeError("connection closed")
+
+    sandbox.run_code("1 + 1")
+
+    assert sandbox._sandbox.calls == []
+
+
+def test_the_eviction_is_read_freshly_rather_than_from_the_old_record(start):
+    sandbox = start(spot=True)
+
+    assert sandbox.preempted_at() is None
+    sandbox._sandbox.spot_evicted_at = fakes.NOW
+    assert sandbox.preempted_at() == str(fakes.NOW)
+    assert sandbox._sandbox.calls == ["refresh_data", "refresh_data"]
+
+
+# --- Stopping -------------------------------------------------------------
+
+
+def test_stopping_deletes_the_sandbox_by_default(start, project):
+    sandbox = start()
+    remote = sandbox._sandbox
 
     sandbox.stop()
+    sandbox.stop()
 
-    assert fake.stopped
-    assert not fake.deleted
-
-
-def test_stop_cleans_up_a_sandbox_left_behind_by_a_failed_start():
-    """`start()` creates the remote sandbox well before it marks itself
-    started (`create_context`, building `SandboxInfo` both come after) —
-    found in review: a failure in between used to leave a real, running
-    sandbox that `stop()`, guarded on `_started` rather than the resource
-    itself, skipped entirely and this object could never clean up again."""
-    sandbox = DaytonaSandbox(config=SandboxConfig(timeout=10.0))
-    fake = _FakeDaytonaSandbox()
-    sandbox._sandbox = fake
+    assert remote.calls == ["delete"]
+    assert project.closed == 1
     assert not sandbox.is_started
+    assert sandbox.info.status == SandboxStatus.STOPPED
+
+
+def test_a_sandbox_can_be_left_standing_for_later(start):
+    sandbox = start(delete_on_stop=False)
+    remote = sandbox._sandbox
 
     sandbox.stop()
 
-    assert fake.deleted
+    assert remote.calls == ["stop"]
+
+
+def test_a_stop_that_fails_is_said_and_one_that_is_slow_is_not(start, caplog):
+    slow, refused = start(), start()
+    slow._sandbox.ending = v2.RequestTimeoutError("still destroying")
+    refused._sandbox.ending = v2.ForbiddenError("delete:sandboxes is missing")
+
+    slow.stop()
+    assert not caplog.records
+    refused.stop()
+    assert "delete:sandboxes is missing" in caplog.text
 
 
 def test_stop_is_a_true_no_op_before_anything_was_ever_created():
     DaytonaSandbox(config=SandboxConfig(timeout=10.0)).stop()
 
 
-# --- Configuration -------------------------------------------------------
+def _ended(sandbox):
+    """What Daytona does at the end of a sandbox's life, and what it answers then."""
+    remote = sandbox._sandbox
+    remote._client.sandboxes.pop(remote.id)
+    return v2.NotFoundError("sandbox not found", status_code=404, code="NOT_FOUND")
 
 
-def test_the_network_policy_becomes_daytonas_own_settings():
-    blocked = _started(SandboxConfig(network_policy="none"))
-    assert blocked._network_params() == {"network_block_all": True}
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda sandbox: sandbox.run_code("1"),
+        lambda sandbox: sandbox.run_code("1", on_stdout=print),
+        lambda sandbox: sandbox.commands.run("ls"),
+        lambda sandbox: sandbox.get_variable("x"),
+    ],
+    ids=["run", "live-run", "command", "variable"],
+)
+def test_a_sandbox_daytona_ended_is_gone_and_not_a_failed_run(start, ask, caplog):
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = _ended(sandbox)
 
-    allowed = _started(
-        SandboxConfig(
-            network_policy="allowlist",
-            allowed_hosts=["pypi.org", "files.pythonhosted.org"],
-        )
-    )
-    assert allowed._network_params() == {"domain_allow_list": "pypi.org,files.pythonhosted.org"}
+    with pytest.raises(SandboxNotFoundError, match="has ended the sandbox sbx_1") as raised:
+        ask(sandbox)
 
-    assert _started(SandboxConfig(network_policy="inherit"))._network_params() == {}
-
-
-def test_an_allowlist_of_nothing_is_refused():
-    sandbox = _started(SandboxConfig(network_policy="allowlist"))
-
-    with pytest.raises(SandboxConfigurationError, match="allowed_hosts"):
-        sandbox._network_params()
-
-
-def test_the_name_travels_as_a_label_not_as_daytonas_name():
-    """Daytona names address a sandbox and must be unique; ours are generated."""
-    sandbox = _started(SandboxConfig(name="tan-law-5384"))
-    sandbox.set_tags({"team": "ai"})
-
-    assert sandbox._labels() == {
-        "created-by": "code-sandboxes",
-        "name": "tan-law-5384",
-        "team": "ai",
-    }
+    assert raised.value.sandbox_id == "sbx_1"
+    # Nor is there anything to warn about when it is let go of.
+    sandbox._sandbox.ending = v2.NotFoundError("sandbox not found", status_code=404)
+    sandbox.stop()
+    assert not caplog.records
 
 
-def test_a_gpu_daytona_does_not_have_is_refused_by_name():
-    daytona = pytest.importorskip("daytona")
-    from code_sandboxes.sandboxes.daytona.daytona import _gpu_types
+def test_a_file_of_a_sandbox_daytona_ended_is_not_a_missing_file(start, monkeypatch):
+    sandbox = start()
+    gone = _ended(sandbox)
 
-    with pytest.raises(SandboxConfigurationError, match="no GPU called 'T4'"):
-        _gpu_types("T4", daytona)
+    def refuse(*_, **__):
+        raise gone
 
-    assert _gpu_types("h100", daytona) == [daytona.GpuType.H100]
-
-
-def test_several_gpus_are_an_ordered_list_of_preferences():
-    """Daytona takes the first of them it can find, which is the point."""
-    daytona = pytest.importorskip("daytona")
-    from code_sandboxes.sandboxes.daytona.daytona import _gpu_types
-
-    assert _gpu_types("H100, rtx_4090 ,H200", daytona) == [
-        daytona.GpuType.H100,
-        daytona.GpuType.RTX_4090,
-        daytona.GpuType.H200,
-    ]
-    # A name repeated is still one preference, in the place it was first named.
-    assert _gpu_types("H100,H100", daytona) == [daytona.GpuType.H100]
-    # And one bad name in a list is still a refusal: falling back silently to
-    # the rest would hand out a GPU nobody asked for.
-    with pytest.raises(SandboxConfigurationError, match="no GPU called 'T4'"):
-        _gpu_types("H100,T4", daytona)
+    monkeypatch.setattr(sandbox._sandbox.fs, "read_bytes", refuse)
+    monkeypatch.setattr(sandbox._sandbox.fs, "write_bytes", refuse)
+    with pytest.raises(SandboxNotFoundError):
+        sandbox._read_file("/a")
+    with pytest.raises(SandboxNotFoundError):
+        sandbox._write_file("/a", b"")
 
 
-def test_resources_are_only_asked_for_when_the_configuration_says_so():
-    daytona = pytest.importorskip("daytona")
+def test_an_answer_that_is_not_about_the_sandbox_is_a_failed_run(start):
+    """The sandbox is asked for before it is called gone, and is there."""
+    sandbox = start()
+    sandbox._sandbox.interpreter.next = v2.NotFoundError("no such thing", status_code=404)
 
-    assert _started(SandboxConfig())._resources(daytona) is None
-    resources = _started(
-        SandboxConfig(cpu_limit=2.0, memory_limit=4 * 1024**3, gpu="H100")
-    )._resources(daytona)
-    assert (resources.cpu, resources.memory, resources.gpu) == (2, 4, 1)
-    assert resources.gpu_type == daytona.GpuType.H100
-
-
-def test_spot_asks_for_exactly_what_the_documented_example_does():
-    """Preemptible capacity: an image, `spot`, and no lingering afterwards."""
-    daytona = pytest.importorskip("daytona")
-
-    params = _started(SandboxConfig(gpu="H100,H200"), spot=True, gpu_count=2)._create_params(
-        daytona
-    )
-
-    assert isinstance(params, daytona.CreateSandboxFromImageParams)
-    assert params.spot is True
-    # Mandatory for spot: a reclaimed sandbox does not hang about.
-    assert params.auto_delete_interval == 0
-    assert params.resources.gpu == 2
-    assert params.resources.gpu_type == [daytona.GpuType.H100, daytona.GpuType.H200]
-
-
-def test_one_gpu_goes_as_one_name_not_as_a_list_of_one():
-    daytona = pytest.importorskip("daytona")
-
-    resources = _started(SandboxConfig(gpu="H100"))._resources(daytona)
-
-    assert resources.gpu_type == daytona.GpuType.H100
-
-
-def test_spot_without_a_gpu_is_refused_with_the_reason():
-    """Daytona rejects it too; saying so here costs no round trip."""
-    daytona = pytest.importorskip("daytona")
-
-    with pytest.raises(SandboxConfigurationError, match="needs a GPU"):
-        _started(SandboxConfig(), spot=True)._create_params(daytona)
-
-
-def test_spot_from_a_snapshot_is_refused():
-    """Only an image carries a machine specification, and spot needs one."""
-    daytona = pytest.importorskip("daytona")
-
-    sandbox = _started(SandboxConfig(gpu="H100"), spot=True, snapshot="my-snapshot")
-    with pytest.raises(SandboxConfigurationError, match="snapshot"):
-        sandbox._create_params(daytona)
-
-
-def test_a_sandbox_that_was_not_asked_for_on_spot_does_not_say_spot():
-    daytona = pytest.importorskip("daytona")
-
-    params = _started(SandboxConfig(gpu="H100"))._create_params(daytona)
-
-    assert params.spot is None
-
-
-def test_being_reclaimed_is_reported_as_being_reclaimed():
-    """A dropped connection and an eviction read alike without asking."""
-    sandbox = _started(SandboxConfig(gpu="H100"), spot=True)
-    sandbox._sandbox.spot_evicted_at = "2026-08-21T10:00:00Z"
-
-    def gone(*_args, **_kwargs):
-        raise RuntimeError("websocket closed")
-
-    sandbox._sandbox.code_interpreter.run_code = gone
-    result = sandbox.run_code("1 + 1")
+    result = sandbox.run_code("1")
 
     assert not result.execution_ok
-    assert "reclaimed at 2026-08-21T10:00:00Z" in (result.execution_error or "")
+    assert "no such thing" in result.execution_error
+    assert sandbox.run_code("1").success
 
 
-def test_a_failure_that_is_not_an_eviction_is_still_reported_as_itself():
-    sandbox = _started(SandboxConfig(gpu="H100"), spot=True)
-
-    def gone(*_args, **_kwargs):
-        raise RuntimeError("websocket closed")
-
-    sandbox._sandbox.code_interpreter.run_code = gone
-    result = sandbox.run_code("1 + 1")
-
-    assert "websocket closed" in (result.execution_error or "")
-    assert "reclaimed" not in (result.execution_error or "")
+# --- Jupyter --------------------------------------------------------------
 
 
-def test_a_sandbox_on_demand_is_never_asked_whether_it_was_reclaimed():
-    """The question costs a round trip and has one answer for on-demand."""
-    sandbox = _started(SandboxConfig())
+def test_the_jupyter_link_lasts_as_long_as_the_sandbox(start):
+    sandbox = start(SandboxConfig(max_lifetime=7200))
 
-    def gone(*_args, **_kwargs):
-        raise RuntimeError("websocket closed")
+    endpoint = sandbox.prepare_jupyter_server(JupyterServerOptions(token="jupyter-secret"))
 
-    sandbox._sandbox.code_interpreter.run_code = gone
-    result = sandbox.run_code("1 + 1")
-
-    assert "websocket closed" in (result.execution_error or "")
-    assert sandbox._sandbox.refreshes == 0
-
-
-def test_the_eviction_is_read_freshly_rather_than_from_the_old_record():
-    """It happened after the sandbox was made, so the copy it holds is stale."""
-    sandbox = _started(SandboxConfig(gpu="H100"), spot=True)
-
-    assert sandbox.preempted_at() is None
-    assert sandbox._sandbox.refreshes == 1
-
-    sandbox._sandbox.spot_evicted_at = "2026-08-21T10:00:00Z"
-    assert sandbox.preempted_at() == "2026-08-21T10:00:00Z"
+    assert sandbox.prepare_jupyter_server() is endpoint
+    assert endpoint.http_url == "https://8888-signed.daytona.example"
+    assert endpoint.websocket_url == "wss://8888-signed.daytona.example"
+    assert endpoint.query == {"token": "jupyter-secret"}
+    (link,) = sandbox._sandbox.ports._calls
+    assert link.kwargs == {"expires_in_seconds": 7200}
 
 
-def test_asking_for_resources_creates_from_an_image():
-    """Daytona takes a machine specification with an image, not a snapshot."""
-    daytona = pytest.importorskip("daytona")
+def test_a_jupyter_that_does_not_start_says_why(start):
+    sandbox = start()
+    sandbox._sandbox.process.run = lambda *_, **__: ProcessResult(
+        reason="exited", exit_code=1, process_id="p", stderr="No module named pip"
+    )
 
-    from_snapshot = _started(SandboxConfig())._create_params(daytona)
-    assert isinstance(from_snapshot, daytona.CreateSandboxFromSnapshotParams)
-
-    from_image = _started(SandboxConfig(cpu_limit=2.0))._create_params(daytona)
-    assert isinstance(from_image, daytona.CreateSandboxFromImageParams)
-    assert from_image.resources.cpu == 2
+    with pytest.raises(SandboxConfigurationError, match="No module named pip"):
+        sandbox.prepare_jupyter_server()
 
 
-def test_a_gpu_sandbox_is_asked_for_as_ephemeral_even_without_spot():
-    """Daytona refuses a GPU sandbox that outlives its stop.
-
-    "GPU sandboxes must be ephemeral; set autoDeleteInterval to 0" — of every
-    GPU sandbox, not only the preemptible ones, which is where this used to be
-    set. An on-demand `gpu=` was therefore refused by the API on creation.
-    """
-    daytona = pytest.importorskip("daytona")
-
-    on_demand = _started(SandboxConfig(gpu="H100"))._create_params(daytona)
-    assert on_demand.auto_delete_interval == 0
-    assert not getattr(on_demand, "spot", None)
-
-    preemptible = _started(SandboxConfig(gpu="H100"), spot=True)._create_params(daytona)
-    assert preemptible.auto_delete_interval == 0
-    assert preemptible.spot is True
-
-    # A sandbox with no GPU is left alone: it may outlive its stop.
-    plain = _started(SandboxConfig())._create_params(daytona)
-    assert getattr(plain, "auto_delete_interval", None) != 0
+def test_a_working_directory_that_cannot_be_read_is_an_error(start):
+    sandbox = start()
+    sandbox._sandbox.process.answers["pwd"] = ProcessResult(
+        reason="exited", exit_code=2, process_id="p"
+    )
+    with pytest.raises(SandboxExecutionError, match="working directory"):
+        sandbox._write_file("notes.txt", b"")
 
 
-def test_only_the_client_settings_that_were_given_are_passed_on():
-    """What is left out is what the SDK reads from the environment."""
-    daytona = pytest.importorskip("daytona")
+# --- Credentials and removed settings -------------------------------------
 
-    assert _started()._client_config(daytona) is None
-    config = _started(api_key="dtn_key")._client_config(daytona)
-    assert config.api_key == "dtn_key"
+
+def test_a_key_that_is_given_is_the_key_that_is_used(start, project):
+    start(api_key="dtn_mine")
+    start()
+
+    given, ambient = project.configs
+    assert given.api_key == "dtn_mine"
+    # What is left out is what the SDK reads from the environment.
+    assert ambient is None
+
+
+def test_a_jwt_needs_its_project(start, project, monkeypatch):
+    with pytest.raises(SandboxConfigurationError, match="DAYTONA_PROJECT_ID"):
+        start(jwt_token="jwt")
+
+    start(jwt_token="jwt", project_id="prj_1")
+    monkeypatch.delenv("DAYTONA_API_KEY")
+    monkeypatch.setenv("DAYTONA_JWT_TOKEN", "ambient")
+    monkeypatch.setenv("DAYTONA_PROJECT_ID", "prj_2")
+    start()
+
+    assert [(each.jwt_token, each.project_id) for each in project.configs] == [
+        ("jwt", "prj_1"),
+        ("ambient", "prj_2"),
+    ]
+
+
+def test_no_credentials_at_all_is_said_before_any_request(project, monkeypatch):
+    monkeypatch.delenv("DAYTONA_API_KEY")
+
+    with pytest.raises(SandboxConfigurationError, match="DAYTONA_API_KEY"):
+        DaytonaSandbox().start()
+    assert project.configs == []
+
+
+@pytest.mark.parametrize(
+    ("removed", "instead"),
+    [
+        ("api_url", "DAYTONA_V2_API_URL"),
+        ("target", "region="),
+        ("organization_id", "project_id="),
+        ("snapshot", "image="),
+    ],
+)
+def test_a_removed_argument_is_refused_with_what_replaces_it(removed, instead):
+    with pytest.raises(SandboxConfigurationError, match=instead):
+        DaytonaSandbox(**{removed: "x"})
+    with pytest.raises(SandboxManagementError, match=instead):
+        get_manager("daytona", **{removed: "x"})
+
+
+@pytest.mark.parametrize("name", ["DAYTONA_API_URL", "DAYTONA_TARGET"])
+def test_a_removed_variable_is_refused(project, monkeypatch, name):
+    monkeypatch.setenv(name, "x")
+
+    with pytest.raises(SandboxConfigurationError, match=name):
+        DaytonaSandbox().start()
 
 
 # --- Registration --------------------------------------------------------
@@ -654,7 +1058,6 @@ def test_the_variant_is_registered_everywhere_a_variant_is_named():
     assert [env.name for env in Sandbox.list_environments(variant="daytona")] == [
         "daytona-default",
         "daytona-gpu",
-        "daytona-gpu-spot",
     ]
     assert get_provider("daytona") is not None
     assert "daytona" in manageable_variants()
@@ -667,80 +1070,72 @@ def test_the_provider_says_what_it_needs():
     assert provider.extra == "daytona"
     assert not provider.is_available({})
     assert provider.is_available({"DAYTONA_API_KEY": "dtn_key"})
-    assert provider.is_available({"DAYTONA_JWT_TOKEN": "jwt", "DAYTONA_ORGANIZATION_ID": "org"})
+    assert provider.is_available({"DAYTONA_JWT_TOKEN": "jwt", "DAYTONA_PROJECT_ID": "prj"})
+    assert not provider.is_available({"DAYTONA_JWT_TOKEN": "jwt"})
 
 
-def test_a_snapshot_with_resources_is_refused_rather_than_silently_dropped():
-    """PLAN_ENV.md correction 13: this used to take the image branch.
-
-    A Daytona snapshot bakes in CPU, memory, disk and GPU and is
-    region-scoped. Asking for resources beside one asks for two different
-    machines, and what came back was a Debian image with the resources and
-    none of the snapshot's content — with nothing saying so. A resource change
-    is a new snapshot (E2-02).
-    """
-    pytest.importorskip("daytona")
-
-    for asked in (
-        {"cpu_limit": 2.0},
-        {"memory_limit": 4 * 1024**3},
-        {"gpu": "H100"},
-    ):
-        sandbox = _started(SandboxConfig(**asked), snapshot="dl-geo-v3")
-        with pytest.raises(SandboxConfigurationError, match="carries its own"):
-            sandbox._create_params(pytest.importorskip("daytona"))
+# --- Managing -------------------------------------------------------------
 
 
-def test_a_snapshot_and_an_image_together_are_refused():
-    """Two things to start from is not a preference: it is a mistake."""
-    daytona = pytest.importorskip("daytona")
+def test_the_manager_lists_reads_labels_and_deletes(start, project):
+    manager = get_manager("daytona")
+    sandbox = start(SandboxConfig(name="one"))
+    project.v2._calls.clear()
 
-    sandbox = _started(SandboxConfig(), snapshot="dl-geo-v3", image="python:3.13-slim")
-    with pytest.raises(SandboxConfigurationError, match="two different things"):
-        sandbox._create_params(daytona)
-
-
-class _SnapshotsNamed:
-    """`daytona.snapshot`, answering the records it was given by id."""
-
-    def __init__(self, **records) -> None:
-        self.records = records
-
-    def get(self, snapshot_id):
-        if snapshot_id not in self.records:
-            raise KeyError(snapshot_id)
-        return self.records[snapshot_id]
-
-
-def test_a_sandbox_of_a_gpu_snapshot_is_ephemeral():
-    """E2-17: a GPU is baked into an Environment's snapshot, so its sandbox asks
-    for a GPU without `gpu=`, and Daytona refuses it unless it is ephemeral."""
-    import types
-
-    daytona = pytest.importorskip("daytona")
-    sandbox = _started(SandboxConfig(), snapshot="dl-gpu-v1")
-    sandbox._daytona = types.SimpleNamespace(
-        snapshot=_SnapshotsNamed(**{"dl-gpu-v1": types.SimpleNamespace(gpu=2)})
+    (listed,) = manager.list()
+    assert (listed.id, listed.name, listed.status) == (
+        sandbox.sandbox_id,
+        "one",
+        SandboxStatus.RUNNING,
     )
-    params = sandbox._create_params(daytona)
-    assert isinstance(params, daytona.CreateSandboxFromSnapshotParams)
-    assert params.auto_delete_interval == 0
+    updated = manager.update(listed.id, tags={"team": "ai"})
+    assert updated.metadata["labels"] == {
+        "created-by": "code-sandboxes",
+        "name": "one",
+        "team": "ai",
+    }
+    assert manager.delete(listed.id) is True
+    assert manager.get(listed.id) is None
+    assert manager.delete(listed.id) is False
+    with pytest.raises(SandboxManagementError, match="No daytona sandbox"):
+        manager.update(listed.id, tags={"team": "ai"})
+    # One request each, and no reading first to delete.
+    assert project.v2.calls == ["iter", "get", "delete", "get", "delete", "get"]
 
 
-def test_a_sandbox_of_a_cpu_snapshot_is_kept_as_asked():
-    import types
+def test_the_record_of_a_deleted_sandbox_is_not_a_sandbox(start):
+    """Daytona goes on answering for one it has destroyed."""
+    sandbox = start()
+    sandbox._sandbox.state = "destroyed"
 
-    daytona = pytest.importorskip("daytona")
-    for records in ({"dl-geo-v3": types.SimpleNamespace(gpu=0)}, {}):
-        sandbox = _started(SandboxConfig(), snapshot="dl-geo-v3")
-        sandbox._daytona = types.SimpleNamespace(snapshot=_SnapshotsNamed(**records))
-        params = sandbox._create_params(daytona)
-        assert getattr(params, "auto_delete_interval", None) != 0
+    assert get_manager("daytona").get(sandbox.sandbox_id) is None
 
 
-def test_a_snapshot_alone_still_creates_from_the_snapshot():
-    daytona = pytest.importorskip("daytona")
+def test_a_refused_key_is_not_a_missing_sandbox(project, monkeypatch):
+    def refuse(_):
+        raise v2.ForbiddenError("read:sandboxes is missing")
 
-    params = _started(SandboxConfig(), snapshot="dl-geo-v3")._create_params(daytona)
-    assert isinstance(params, daytona.CreateSandboxFromSnapshotParams)
-    assert params.snapshot == "dl-geo-v3"
+    monkeypatch.setattr(project.v2, "get", refuse)
+    with pytest.raises(v2.ForbiddenError):
+        get_manager("daytona").get("sbx_1")
+
+
+def test_a_sandbox_the_manager_creates_outlives_the_call(project):
+    info = get_manager("daytona", region="eu").create(name="kept")
+
+    (remote,) = project.v2.sandboxes.values()
+    assert remote.id == info.id
+    assert remote.calls == []
+    assert project.v2.created.kwargs["persistent"] is True
+    assert project.v2.created.kwargs["region"] == "eu"
+    assert project.closed == 1
+
+
+def test_every_state_of_a_sandbox_has_a_word_here():
+    from typing import get_args
+
+    from daytona.v2.types import SandboxState
+
+    from code_sandboxes.manage import _DAYTONA_STATES
+
+    assert set(get_args(SandboxState)) - {"unknown"} == set(_DAYTONA_STATES)

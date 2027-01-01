@@ -258,8 +258,8 @@ PROVIDERS: tuple[SandboxProvider, ...] = (
                 hint=("Create an API key at app.daytona.io and set DAYTONA_API_KEY."),
             ),
             ProviderRequirement(
-                env_vars=("DAYTONA_JWT_TOKEN", "DAYTONA_ORGANIZATION_ID"),
-                hint=("Set DAYTONA_JWT_TOKEN with the DAYTONA_ORGANIZATION_ID it belongs to."),
+                env_vars=("DAYTONA_JWT_TOKEN", "DAYTONA_PROJECT_ID"),
+                hint=("Set DAYTONA_JWT_TOKEN with the DAYTONA_PROJECT_ID it acts in."),
             ),
         ),
         list_environments=_environments_of(SandboxVariant.DAYTONA),

@@ -9,7 +9,7 @@ sample, a model card, a tutorial notebook — each named by where it comes
 from, where it goes and what its sha256 must be. Those files are not
 attached at launch; they are BAKED into the artifact the sandbox starts
 from, so they are there before the kernel is, on every provider: the
-Datalayer runtime image, a Daytona snapshot, an E2B template, a Modal image.
+Datalayer runtime image, a Daytona image, an E2B template, a Modal image.
 
 The build is the same everywhere: one verified fetch per entry —
 
@@ -30,20 +30,20 @@ What differs is what each provider calls an artifact:
   image's Dockerfile.
 - **Modal** takes a `modal.Image`, built here with `run_commands` of the
   same fetches; the SDK is imported when the build is made, not before.
-- **Daytona** takes an `Image` of the Daytona SDK's builder, with the same
-  commands, and a snapshot created from it; the snapshot name is the
-  reference.
+- **Daytona** takes an `ImageBuilder` of its SDK, with the same commands, and
+  builds the image in the project, whose name is the reference.
 - **E2B** has no builder this package can rely on offline: the Dockerfile
   the `e2b template build` CLI consumes is written, and its path is the
   reference.
 
-Nothing here touches a provider's network except the Daytona snapshot
-creation, and that only through a client the caller may hand in.
+Nothing here touches a provider's network except the Daytona image
+build, and that only through a client the caller may hand in.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import posixpath
 import shlex
 from pathlib import Path
@@ -55,6 +55,8 @@ from .exceptions import SandboxConfigurationError
 
 if TYPE_CHECKING:
     from .base import Sandbox
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ENVIRONMENT_CONTENTS_MANIFEST",
@@ -275,34 +277,67 @@ def _build_modal(build: EnvironmentBuild) -> BuiltArtifact:
     )
 
 
+#: How long the build of a Daytona image may take, in seconds.
+DAYTONA_BUILD_TIMEOUT = 30 * 60
+
+
 def _build_daytona(
-    build: EnvironmentBuild, *, snapshot_name: str | None, daytona_client: Any | None
+    build: EnvironmentBuild, *, image_name: str | None, daytona_client: Any | None
 ) -> BuiltArtifact:
-    try:
-        import daytona
-    except ImportError as exc:
-        raise SandboxConfigurationError(
-            "daytona is required to build a Daytona snapshot. Install it with: pip install daytona"
-        ) from exc
+    from .sandboxes.daytona.client import connect, import_daytona, outside_loop
+
+    v2 = import_daytona().v2
     if build.base_image:
-        image = daytona.Image.base(build.base_image)
+        image = v2.ImageBuilder.from_registry(build.base_image)
     else:
-        image = daytona.Image.debian_slim("3.12")
+        image = v2.ImageBuilder.debian_slim("3.12")
     image = image.run_commands(*build_commands(build))
-    name = snapshot_name or f"{build.environment}-contents"
-    client = daytona_client if daytona_client is not None else daytona.Daytona()
-    params = daytona.CreateSnapshotParams(name=name, image=image)
-    client.snapshot.create(params)
+    name = image_name or f"{build.environment}-contents"
+    client = daytona_client if daytona_client is not None else connect()
+    try:
+        # A build is submitted, and answered with before it is over.
+        made = outside_loop(client.v2.images.build, image, name=name)
+        # One ready at once was there before, and is nobody's to delete.
+        if made.status != "ready":
+            try:
+                _wait_for_daytona_image(client, made.id, name)
+            except BaseException:
+                # Nothing records it, and it would hold its name.
+                _discard_daytona_image(client, made.id)
+                raise
+    finally:
+        if daytona_client is None:
+            client.close()
     return BuiltArtifact(
         provider="daytona", reference=name, entries=list(build.entries), image=image
     )
+
+
+def _wait_for_daytona_image(client: Any, image_id: str, name: str) -> None:
+    from .sandboxes.daytona.client import outside_loop
+
+    made = outside_loop(client.v2.images.get, image_id, wait="ready", timeout=DAYTONA_BUILD_TIMEOUT)
+    if made.status != "ready":
+        raise SandboxConfigurationError(
+            f"Daytona could not build the image {name!r}: {made.error or made.status}"
+        )
+
+
+def _discard_daytona_image(client: Any, image_id: str) -> None:
+    """Delete an image whose build failed; never a second reason to fail."""
+    from .sandboxes.daytona.client import outside_loop
+
+    try:
+        outside_loop(client.v2.images.delete, image_id)
+    except Exception as error:
+        logger.warning("Could not delete the Daytona image %s: %s", image_id, error)
 
 
 def build_artifact(
     build: EnvironmentBuild,
     *,
     output_path: str | Path | None = None,
-    snapshot_name: str | None = None,
+    image_name: str | None = None,
     daytona_client: Any | None = None,
 ) -> BuiltArtifact:
     """Build the Environment's contents into an artifact of its provider.
@@ -312,9 +347,9 @@ def build_artifact(
         output_path: Where to write the Dockerfile — required for E2B, whose
             CLI builds from it; optional for Datalayer, whose fragment is
             returned as text either way.
-        snapshot_name: The Daytona snapshot to create; the Environment's
-            name with `-contents` by default.
-        daytona_client: A `daytona.Daytona` to create the snapshot with; one
+        image_name: What to call the Daytona image; the Environment's name
+            with `-contents` by default.
+        daytona_client: A `daytona.Daytona` to build the image with; one
             is made from the environment's credentials by default.
     """
     if build.provider == "datalayer":
@@ -324,7 +359,7 @@ def build_artifact(
     if build.provider == "modal":
         return _build_modal(build)
     if build.provider == "daytona":
-        return _build_daytona(build, snapshot_name=snapshot_name, daytona_client=daytona_client)
+        return _build_daytona(build, image_name=image_name, daytona_client=daytona_client)
     raise SandboxConfigurationError(f"no builder for provider {build.provider!r}")
 
 

@@ -7,18 +7,25 @@ on:
     branches: [ main, develop ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   python-build:
     name: Python Build & Test (${{ matrix.python-version }})
     strategy:
+      # A version that fails does not hide what the others say.
+      fail-fast: false
       matrix:
         python-version: ['3.11', '3.12', '3.13']
     uses: ./.github/workflows/reusable-python.yaml
     with:
       python-version: ${{ matrix.python-version }}
-      install-extras: test,typing,datalayer
+      install-extras: test,typing,datalayer,daytona
       extra-packages: dbus-python keyring secretstorage
       run-tests: true
-      test-command: pytest tests/ --cov=code_sandboxes --cov-report term-missing
+      # The slowest tests are named, so that one that waits is seen.
+      test-command: pytest tests/ --durations=25 --cov=code_sandboxes --cov-report term-missing
       run-mypy: true
       mypy-target: code_sandboxes

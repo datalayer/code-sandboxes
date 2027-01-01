@@ -166,8 +166,8 @@ needs.
   places a sandbox on runners of one kind only, so if several are given
   comma-separated the first one is used rather than walked as a fallback list.
 - `daytona`: starts a Daytona sandbox; `--gpu` takes Daytona's own flavors
-  (`H100`, `H200`, `RTX-4090`, ...), several of them comma-separated to fall
-  back along, and `--spot` runs on preemptible capacity.
+  (`H100`, `RTX-PRO-6000`, `T4`, ...), several of them comma-separated to fall
+  back along, and `--spot` runs on preemptible capacity, without a GPU.
 - `e2b`: starts an E2B microVM from the interpreter's own template,
   `code-interpreter-v1`. Another is named from Python with `template=`, and has
   to be built on top of it — only a template carrying a Jupyter kernel can
@@ -274,7 +274,7 @@ Connection settings go to `get_manager` and stay out of the verbs:
 get_manager("jupyter-server", server_url="http://localhost:8888", token="...")
 get_manager("google-colab", server_url="https://...", proxy_token="...")
 get_manager("modal", app_name="code-sandboxes")
-get_manager("daytona", api_key="dtn_...", target="eu")
+get_manager("daytona", api_key="dtn_...", region="eu")
 get_manager("e2b", api_key="e2b_...", domain="e2b.example.com")
 get_manager("coreweave", api_key="...", base_url="https://api.cwsandbox.com")
 get_manager("cloudflare", api_url="https://...workers.dev", api_key="...")
@@ -289,7 +289,7 @@ get_manager("datalayer", token="...", run_url="https://...")
 | `cloudflare` | a container of a deployed sandbox bridge | — nothing in place | the Cloudflare sandbox |
 | `coreweave` | a sandbox of the CoreWeave organization | — nothing in place | the CoreWeave sandbox |
 | `datalayer` | a runtime of the Datalayer platform | the capabilities | the runtime |
-| `daytona` | a sandbox of the Daytona organization | the labels | the Daytona sandbox |
+| `daytona` | a sandbox of the Daytona project | the labels | the Daytona sandbox |
 | `docker` | a container labelled `code-sandboxes` | the name | the container (forced) |
 | `e2b` | a sandbox of the E2B account | — nothing in place | the E2B sandbox |
 | `eval`, `monty` | an object inside the creating process | — not supported | — not supported |

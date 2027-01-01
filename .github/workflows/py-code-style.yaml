@@ -40,5 +40,6 @@ jobs:
     uses: ./.github/workflows/reusable-python.yaml
     with:
       python-version: '3.11'
+      install-system-deps: false
       extra-packages: pre-commit
       run-pre-commit: true

@@ -38,6 +38,7 @@ jobs:
     uses: ./.github/workflows/reusable-python.yaml
     with:
       python-version: '3.12'
+      install-system-deps: false
       install-extras: typing
       extra-packages: types-requests
       run-mypy: true
