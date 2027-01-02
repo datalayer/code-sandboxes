@@ -6,6 +6,13 @@
 
 # Changelog
 
+## Unreleased
+
+- **The output of `commands.exec()` and `commands.spawn()` can be read.**
+  `stdout`, `stderr`, `read_stdout()` and `read_stderr()` of the process were
+  always empty. Nothing read its pipes either, so a process that wrote more than
+  a pipe holds (64 KiB on Linux) stopped there, and `wait()` never returned.
+
 ## 1.14.1
 
 - **A start that fails leaves nothing running**, on the `docker`,
