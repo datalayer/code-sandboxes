@@ -6,6 +6,12 @@
 
 # Changelog
 
+## Unreleased
+
+- **Code that raises runs once on the `eval` variant.** A snippet of more than
+  one statement that raised was run a second time from the top, so its side
+  effects and its output came twice.
+
 ## 1.14.1
 
 - **A start that fails leaves nothing running**, on the `docker`,
