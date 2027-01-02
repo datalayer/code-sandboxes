@@ -278,10 +278,26 @@ async def __user_code__():
                                 continue
                             namespace[key] = value
                 else:
-                    # Try to evaluate as an expression first
+                    # Compiled before any of it runs: an error the code raises,
+                    # a SyntaxError included, is the code's own and no reason to
+                    # run it again.
+                    statements = None
                     try:
-                        compiled = compile(code, "<sandbox>", "eval")
-                        result_value = eval(compiled, namespace)
+                        expression = compile(code, "<sandbox>", "eval")
+                    except SyntaxError:
+                        # Not a pure expression. If the last statement is one,
+                        # its value is the result.
+                        parsed = ast.parse(code, "<sandbox>", mode="exec")
+                        expression = None
+                        if parsed.body and isinstance(parsed.body[-1], ast.Expr):
+                            last_expr = ast.Expression(parsed.body.pop().value)
+                            expression = compile(last_expr, "<sandbox>", "eval")
+                        statements = compile(parsed, "<sandbox>", "exec")
+
+                    if statements is not None:
+                        exec(statements, namespace)
+                    if expression is not None:
+                        result_value = eval(expression, namespace)
                         if asyncio.iscoroutine(result_value):
                             result_value = _run_coroutine_sync(result_value)
                         if result_value is not None:
@@ -292,35 +308,6 @@ async def __user_code__():
                             results.append(result)
                             if on_result:
                                 on_result(result)
-                    except SyntaxError:
-                        # Not a pure expression, execute as statements
-                        # If the last statement is an expression, evaluate it and capture the result
-                        try:
-                            parsed = ast.parse(code, mode="exec")
-                            if parsed.body and isinstance(parsed.body[-1], ast.Expr):
-                                last_expr = parsed.body.pop()
-
-                                if parsed.body:
-                                    exec(compile(parsed, "<sandbox>", "exec"), namespace)
-
-                                expr_code = ast.Expression(last_expr.value)
-                                result_value = eval(
-                                    compile(expr_code, "<sandbox>", "eval"), namespace
-                                )
-                                if asyncio.iscoroutine(result_value):
-                                    result_value = _run_coroutine_sync(result_value)
-                                if result_value is not None:
-                                    result = Result(
-                                        data={"text/plain": repr(result_value)},
-                                        is_main_result=True,
-                                    )
-                                    results.append(result)
-                                    if on_result:
-                                        on_result(result)
-                            else:
-                                exec(compile(parsed, "<sandbox>", "exec"), namespace)
-                        except Exception:
-                            exec(code, namespace)
 
         except SystemExit as e:
             # Handle sys.exit() calls - capture the exit code

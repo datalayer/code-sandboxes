@@ -88,6 +88,50 @@ class TestEvalSandbox:
             assert execution.code_error is not None
             assert execution.code_error.name == "ZeroDivisionError"
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "runs.append(1)\nraise ValueError('x')",
+            "runs.append(1)\n1 / 0",
+            "runs.append(1)\nint('x')",
+            "(runs.append(1), compile('1 +', '', 'eval'))",
+            "runs.append(1)\ncompile('1 +', '', 'eval')",
+        ],
+    )
+    def test_code_that_raises_runs_once(self, code):
+        """An error the code raises is reported, not a reason to run it again."""
+        with EvalSandbox() as sandbox:
+            sandbox.run_code("runs = []")
+            result = sandbox.run_code(code)
+
+            assert result.code_error is not None
+            assert sandbox.get_variable("runs") == [1]
+
+    def test_the_traceback_shows_only_the_error_of_the_code(self):
+        with EvalSandbox() as sandbox:
+            result = sandbox.run_code("x = 1\nx / 0")
+
+            assert result.code_error.name == "ZeroDivisionError"
+            assert "During handling" not in result.code_error.traceback
+
+    def test_a_result_handler_that_raises_does_not_run_the_code_again(self):
+        def refuse(result):
+            raise RuntimeError("handler")
+
+        with EvalSandbox() as sandbox:
+            sandbox.run_code("runs = []")
+            sandbox.run_code("runs.append(1)\nlen(runs)", on_result=refuse)
+
+            assert sandbox.get_variable("runs") == [1]
+
+    def test_code_that_does_not_compile_does_not_run(self):
+        with EvalSandbox() as sandbox:
+            sandbox.run_code("runs = []")
+            result = sandbox.run_code("runs.append(1)\nreturn\n1")
+
+            assert result.code_error.name == "SyntaxError"
+            assert sandbox.get_variable("runs") == []
+
     def test_run_code_syntax_error(self):
         """Test handling syntax errors."""
         with EvalSandbox() as sandbox:
