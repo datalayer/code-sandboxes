@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 _ENVELOPE_START = "<<code-sandboxes:command-result>>"
 _ENVELOPE_END = "<</code-sandboxes:command-result>>"
 
+#: How long to wait before asking a running process for more output.
+_OUTPUT_POLL_SECONDS = 0.1
+
 
 @dataclass
 class CommandResult:
@@ -68,6 +71,7 @@ class ProcessHandle:
     _exit_code: Optional[int] = None
     _stdout_buffer: list[str] = field(default_factory=list)
     _stderr_buffer: list[str] = field(default_factory=list)
+    _output_ended: bool = False
 
     def __post_init__(self):
         self._process_var = f"__proc_{id(self)}__"
@@ -79,8 +83,7 @@ class ProcessHandle:
         Yields:
             Lines from stdout as they become available.
         """
-        # For synchronous implementation, return buffered output
-        yield from self._stdout_buffer
+        yield from self._stream(self._stdout_buffer)
 
     @property
     def stderr(self) -> Iterator[str]:
@@ -89,23 +92,54 @@ class ProcessHandle:
         Yields:
             Lines from stderr as they become available.
         """
-        yield from self._stderr_buffer
+        yield from self._stream(self._stderr_buffer)
+
+    def _stream(self, buffer: list[str]) -> Iterator[str]:
+        """Yield the lines of a buffer, and those still to come, until the output ends."""
+        sent = 0
+        while True:
+            self._fetch_output()
+            while sent < len(buffer):
+                yield buffer[sent]
+                sent += 1
+            if self._output_ended:
+                return
+            time.sleep(_OUTPUT_POLL_SECONDS)
+
+    def _fetch_output(self) -> None:
+        """Bring over the lines the process has written since the last fetch."""
+        if self._output_ended:
+            return
+        # `ended` is read before the lines, so that none comes after it.
+        execution = self.sandbox.run_code(f"""
+__proc_output__ = {{'ended': not any(t.is_alive() for t in {self._process_var}.readers)}}
+__proc_output__['stdout'] = {self._process_var}.stdout_lines[{len(self._stdout_buffer)}:]
+__proc_output__['stderr'] = {self._process_var}.stderr_lines[{len(self._stderr_buffer)}:]
+""")
+        if not execution.execution_ok or execution.code_error:
+            # The process did not start, or its session is gone: nothing more comes.
+            self._output_ended = True
+            return
+        output = self.sandbox.get_variable("__proc_output__")
+        self._stdout_buffer.extend(output["stdout"])
+        self._stderr_buffer.extend(output["stderr"])
+        self._output_ended = output["ended"]
 
     def read_stdout(self) -> str:
-        """Read all stdout content.
+        """Read all stdout content, waiting until the process has closed it.
 
         Returns:
             All stdout content as a string.
         """
-        return "\n".join(self._stdout_buffer)
+        return "\n".join(self.stdout)
 
     def read_stderr(self) -> str:
-        """Read all stderr content.
+        """Read all stderr content, waiting until the process has closed it.
 
         Returns:
             All stderr content as a string.
         """
-        return "\n".join(self._stderr_buffer)
+        return "\n".join(self.stderr)
 
     def wait(self, timeout: Optional[float] = None) -> int:
         """Wait for the process to complete.
@@ -327,16 +361,36 @@ print({_ENVELOPE_START!r} + __cmd_json__.dumps(__cmd_output__) + {_ENVELOPE_END!
         env_str = f", env={{**os.environ, **{env!r}}}" if env else ""
         cwd_str = f", cwd={cwd!r}" if cwd else ""
 
+        # Both pipes are read from the start, in threads: a process whose pipe is
+        # full stops until somebody reads it, and would never end.
         code = f"""
 import subprocess
 import os
+import threading
 
 {process._process_var} = subprocess.Popen(
     {list(args)!r},
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
-    text=True{cwd_str}{env_str}
+    text=True,
+    errors='replace'{cwd_str}{env_str}
 )
+
+def __read_lines__(stream, lines):
+    for line in stream:
+        lines.append(line.rstrip('\\n'))
+
+{process._process_var}.stdout_lines = []
+{process._process_var}.stderr_lines = []
+{process._process_var}.readers = [
+    threading.Thread(target=__read_lines__, args=pipe, daemon=True)
+    for pipe in (
+        ({process._process_var}.stdout, {process._process_var}.stdout_lines),
+        ({process._process_var}.stderr, {process._process_var}.stderr_lines),
+    )
+]
+for __reader__ in {process._process_var}.readers:
+    __reader__.start()
 __proc_pid__ = {process._process_var}.pid
 """
 
