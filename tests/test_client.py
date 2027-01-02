@@ -258,6 +258,21 @@ def test_execution_error_converts_to_error_output():
     ]
 
 
+def test_a_reply_keeps_the_lines_as_the_kernel_wrote_them():
+    """`print(".", end="")` three times is one line of three dots, with no end."""
+    dots = [OutputMessage(line=".", terminated=False) for _ in range(3)]
+    execution = ExecutionResult(
+        logs=Logs(
+            stdout=[OutputMessage(line="a"), OutputMessage(line=""), *dots],
+            stderr=[*dots, OutputMessage(line="done", error=True)],
+        )
+    )
+
+    outputs = execution_result_to_reply(execution)["outputs"]
+
+    assert [output["text"] for output in outputs] == ["a\n\n...", "...done\n"]
+
+
 class _FakeKernelClient:
     """Minimal kernel client that records how it was stopped."""
 

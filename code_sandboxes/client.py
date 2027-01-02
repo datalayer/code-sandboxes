@@ -74,6 +74,11 @@ __all__ = ["CodeExecutionOutcome", "CodeSandboxClient", "execution_result_to_rep
 StreamingItem = Union[OutputMessage, Result, CodeError]
 
 
+def _stream_text(messages: list[OutputMessage]) -> str:
+    """The text of a stream as the kernel wrote it, its last newline included."""
+    return "".join(message.line + ("\n" if message.terminated else "") for message in messages)
+
+
 def execution_result_to_reply(execution: ExecutionResult) -> dict[str, Any]:
     """Convert a variant-neutral execution result to a Jupyter-shaped reply."""
     outputs: list[dict[str, Any]] = []
@@ -83,7 +88,7 @@ def execution_result_to_reply(execution: ExecutionResult) -> dict[str, Any]:
             {
                 "output_type": "stream",
                 "name": "stdout",
-                "text": "\n".join(message.line for message in execution.logs.stdout) + "\n",
+                "text": _stream_text(execution.logs.stdout),
             }
         )
     if execution.logs.stderr:
@@ -91,7 +96,7 @@ def execution_result_to_reply(execution: ExecutionResult) -> dict[str, Any]:
             {
                 "output_type": "stream",
                 "name": "stderr",
-                "text": "\n".join(message.line for message in execution.logs.stderr) + "\n",
+                "text": _stream_text(execution.logs.stderr),
             }
         )
 
