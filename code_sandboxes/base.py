@@ -33,7 +33,7 @@ from .contents import (
     unsupported,
 )
 from .exceptions import SandboxNotStartedError
-from .filesystem import SandboxFilesystem
+from .filesystem import SandboxFilesystem, run_file_code
 from .interfaces import ISandboxClient
 from .models import (
     CodeError,
@@ -1220,7 +1220,7 @@ import base64
 with open({path!r}, 'wb') as f:
     f.write(base64.b64decode({encoded!r}))
 """
-        self.run_code(code)
+        run_file_code(self, code, f"Could not write file: {path}")
 
     def _read_file(self, path: str) -> bytes:
         """Read a file from the sandbox. Override in subclasses for better performance."""
@@ -1231,6 +1231,7 @@ import base64
 with open({path!r}, 'rb') as f:
     __file_content__ = base64.b64encode(f.read()).decode('utf-8')
 """
-        self.run_code(code)
+        # Checked, because the variable still holds the file read before this one.
+        run_file_code(self, code, f"Could not read file: {path}", FileNotFoundError)
         encoded = self.get_variable("__file_content__")
         return base64.b64decode(encoded)

@@ -10,6 +10,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
+from .exceptions import SandboxExecutionError
+
 if TYPE_CHECKING:
     from .base import Sandbox
 
@@ -82,6 +84,24 @@ class FileWatchEvent:
     new_path: Optional[str] = None
 
 
+def run_file_code(
+    sandbox: "Sandbox", code: str, failure: str, error: type[OSError] = OSError
+) -> None:
+    """Run the code of a file operation, and raise when it did not do its work.
+
+    Raises:
+        SandboxExecutionError: The sandbox could not run the code.
+        OSError: The code ran and failed. `error` names a narrower type.
+    """
+    execution = sandbox.run_code(code)
+    if not execution.execution_ok:
+        raise SandboxExecutionError(
+            "SandboxError", execution.execution_error or "Sandbox execution failed"
+        )
+    if execution.code_error:
+        raise error(f"{failure}: {execution.code_error.name}: {execution.code_error.value}")
+
+
 class SandboxFilesystem:
     """Filesystem operations for a sandbox.
 
@@ -146,15 +166,23 @@ with open({path!r}, 'r') as f:
         """
         if make_dirs:
             dir_path = str(Path(path).parent)
-            self._sandbox.run_code(f"""
+            run_file_code(
+                self._sandbox,
+                f"""
 import os
 os.makedirs({dir_path!r}, exist_ok=True)
-""")
+""",
+                f"Could not create directory: {dir_path}",
+            )
 
-        self._sandbox.run_code(f"""
+        run_file_code(
+            self._sandbox,
+            f"""
 with open({path!r}, 'w') as f:
     f.write({content!r})
-""")
+""",
+            f"Could not write file: {path}",
+        )
 
     def write_bytes(self, path: str, content: bytes, make_dirs: bool = True) -> None:
         """Write a binary file to the sandbox.
@@ -166,10 +194,14 @@ with open({path!r}, 'w') as f:
         """
         if make_dirs:
             dir_path = str(Path(path).parent)
-            self._sandbox.run_code(f"""
+            run_file_code(
+                self._sandbox,
+                f"""
 import os
 os.makedirs({dir_path!r}, exist_ok=True)
-""")
+""",
+                f"Could not create directory: {dir_path}",
+            )
 
         self._sandbox._write_file(path, content)
 
@@ -274,15 +306,23 @@ __is_dir__ = os.path.isdir({path!r})
             parents: Whether to create parent directories.
         """
         if parents:
-            self._sandbox.run_code(f"""
+            run_file_code(
+                self._sandbox,
+                f"""
 import os
 os.makedirs({path!r}, exist_ok=True)
-""")
+""",
+                f"Could not create directory: {path}",
+            )
         else:
-            self._sandbox.run_code(f"""
+            run_file_code(
+                self._sandbox,
+                f"""
 import os
 os.mkdir({path!r})
-""")
+""",
+                f"Could not create directory: {path}",
+            )
 
     def rm(self, path: str, recursive: bool = False) -> None:
         """Remove a file or directory.
@@ -292,18 +332,26 @@ os.mkdir({path!r})
             recursive: Whether to remove directories recursively.
         """
         if recursive:
-            self._sandbox.run_code(f"""
+            run_file_code(
+                self._sandbox,
+                f"""
 import shutil
 shutil.rmtree({path!r}, ignore_errors=True)
-""")
+""",
+                f"Could not remove: {path}",
+            )
         else:
-            self._sandbox.run_code(f"""
+            run_file_code(
+                self._sandbox,
+                f"""
 import os
 if os.path.isdir({path!r}):
     os.rmdir({path!r})
 else:
     os.remove({path!r})
-""")
+""",
+                f"Could not remove: {path}",
+            )
 
     def copy(self, src: str, dst: str) -> None:
         """Copy a file or directory.
@@ -312,14 +360,18 @@ else:
             src: Source path.
             dst: Destination path.
         """
-        self._sandbox.run_code(f"""
+        run_file_code(
+            self._sandbox,
+            f"""
 import shutil
 import os
 if os.path.isdir({src!r}):
     shutil.copytree({src!r}, {dst!r})
 else:
     shutil.copy2({src!r}, {dst!r})
-""")
+""",
+            f"Could not copy: {src} to {dst}",
+        )
 
     def move(self, src: str, dst: str) -> None:
         """Move a file or directory.
@@ -328,10 +380,14 @@ else:
             src: Source path.
             dst: Destination path.
         """
-        self._sandbox.run_code(f"""
+        run_file_code(
+            self._sandbox,
+            f"""
 import shutil
 shutil.move({src!r}, {dst!r})
-""")
+""",
+            f"Could not move: {src} to {dst}",
+        )
 
     def get_info(self, path: str) -> FileInfo:
         """Get information about a file or directory.
